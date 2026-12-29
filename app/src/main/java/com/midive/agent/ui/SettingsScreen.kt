@@ -114,6 +114,7 @@ fun SettingsScreen(
     onKeepListeningChange: (Boolean) -> Unit,
     onVoiceBargeInChange: (Boolean) -> Unit,
     onVisionModeChange: (VisionMode) -> Unit,
+    onMaxStepBudgetChange: (Int) -> Unit,
     onPreviewVoice: () -> Unit,
     onOverlayChange: (Boolean) -> Unit
 ) {
@@ -922,6 +923,43 @@ fun SettingsScreen(
                             Text(
                                 text = mode.label,
                                 style = MaterialTheme.typography.labelMedium,
+                                color = if (selected) palette.primaryFg else palette.ink
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = palette.border)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Step budget",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.ink
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(15, 20, 30, 40).forEach { budget ->
+                        val selected = settings.maxStepBudget == budget
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) palette.primaryBg else palette.canvas)
+                                .border(
+                                    1.dp,
+                                    if (selected) palette.primaryBg else palette.border,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable { onMaxStepBudgetChange(budget) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = budget.toString(),
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                 color = if (selected) palette.primaryFg else palette.ink
                             )
                         }

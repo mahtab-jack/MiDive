@@ -1,5 +1,8 @@
 package com.midive.agent.ai
 
+import com.midive.agent.agent.CommandRouter
+import com.midive.agent.agent.ModelRouteKind
+import com.midive.agent.agent.RouteDecision
 import com.midive.agent.data.AgentAction
 import com.midive.agent.data.HighlightShape
 import com.midive.agent.data.HistoryStep
@@ -7,6 +10,7 @@ import com.midive.agent.data.MessageRole
 import com.midive.agent.data.ProviderConfig
 import com.midive.agent.data.ProviderKind
 import com.midive.agent.data.ScrollDirection
+import com.midive.agent.data.UtteranceIntent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -30,6 +34,14 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class AiApiException(message: String) : Exception(message)
+
+data class AgentStepReply(
+    val action: AgentAction,
+    val plan: List<String>? = null,
+    val currentStep: Int? = null,
+    val completedStep: String? = null,
+    val fact: String? = null
+)
 
 class AiAgentClient {
 
@@ -94,13 +106,149 @@ class AiAgentClient {
             .ifBlank { "I didn't catch a clear answer for that." }
     }
 
+    suspend fun routeUtterance(
+        provider: ProviderConfig,
+        assistantName: String,
+        utterance: String,
+        memoryContext: String = "",
+        recentConversation: List<Pair<MessageRole, String>> = emptyList(),
+        onRawResponse: ((attempt: String, raw: String, latencyMs: Long, usedScreenshot: Boolean) -> Unit)? = null
+    ): RouteDecision = withContext(Dispatchers.IO) {
+        val model = provider.activeModel
+        if (model.isEmpty()) throw AiApiException("Pick a model in Settings first.")
+        if (!provider.hasKey) throw AiApiException("I need your ${provider.name} API key in Settings.")
+
+        val safeName = assistantName.trim().ifBlank { "MiDive" }
+        val sysPrompt = buildString {
+            append("You are the router for $safeName, an Android voice agent.\n")
+            append(CommandRouter.TOOL_CAPABILITIES_SUMMARY).append('\n')
+            append("Decide how to handle the user's message (English, Hindi, or mixed). Output ONLY one JSON object:\n")
+            append("""{"route":"answer"|"act"|"ask_user","reply":"...","reason":"..."}""").append('\n')
+            append("Rules:\n")
+            append("- Choose \"act\" whenever the user wants ANY phone action, opening/closing apps, searching inside an app, playing media, clicking/tapping/scrolling/typing, taking a screenshot, highlighting UI, changing settings, saving/forgetting memory, or reading UI elements to act on them.\n")
+            append("- Choose \"answer\" ONLY for pure knowledge questions, chat, advice, math, translation, or explaining what is truly impossible (with the closest available option).\n")
+            append("- Choose \"ask_user\" ONLY when critical info is missing and you cannot safely start.\n")
+            append("- If route is \"answer\" or \"ask_user\", put a concise natural spoken response (1-3 sentences, no markdown) in \"reply\". NEVER claim you cannot open apps or control the phone if a tool above covers it. NEVER say you will do an action in the future inside \"answer\" — choose \"act\" instead.\n")
+            if (memoryContext.isNotBlank()) {
+                append("PERSISTENT USER MEMORY & REPLY LANGUAGE:\n").append(memoryContext.trim()).append('\n')
+            } else {
+                append("Match the user's language (Hindi Devanagari -> Hindi Devanagari; English -> casual English). Never reply in Hinglish/Romanized Hindi.\n")
+            }
+        }
+        val prompt = formatPromptWithHistory(utterance, recentConversation)
+
+        val startedMs = System.currentTimeMillis()
+        val raw = when (provider.kind) {
+            ProviderKind.GEMINI -> callGeminiPlainText(provider, model, sysPrompt, prompt, screenshotBase64 = null, useRouterFormat = true)
+            ProviderKind.OPENAI_COMPATIBLE -> sendOpenAiRequest(
+                url = resolveOpenAiUrl(provider.baseUrl),
+                apiKey = provider.apiKey,
+                model = model,
+                sysPrompt = sysPrompt,
+                prompt = prompt,
+                useJsonMode = true,
+                screenshotBase64 = null
+            ).let { extractOpenAiText(it).orEmpty() }
+            ProviderKind.ANTHROPIC -> callAnthropic(provider, model, sysPrompt, prompt)
+        }
+        onRawResponse?.invoke("router", raw, System.currentTimeMillis() - startedMs, false)
+
+        parseRouteDecision(raw)
+    }
+
+    suspend fun classifyUtteranceWithActiveTask(
+        provider: ProviderConfig,
+        taskBlock: String,
+        utterance: String,
+        onRawResponse: ((attempt: String, raw: String, latencyMs: Long, usedScreenshot: Boolean) -> Unit)? = null
+    ): Pair<UtteranceIntent, String> = withContext(Dispatchers.IO) {
+        val model = provider.activeModel
+        if (model.isEmpty() || !provider.hasKey) return@withContext UtteranceIntent.NEW_TASK to ""
+
+        val sysPrompt = buildString {
+            append("You classify a new user utterance while an Android phone agent already has an active or paused task.\n")
+            append("Output ONLY JSON: {\"intent\":\"cancel\"|\"correction\"|\"answer_to_question\"|\"side_question\"|\"resume_task\"|\"new_task\",\"note\":\"short note\"}\n")
+            append("- cancel: user wants to abort/stop the ongoing task.\n")
+            append("- resume_task: user wants to continue the paused task.\n")
+            append("- answer_to_question: user is answering the task's pending question or giving permission/detail it waited for.\n")
+            append("- correction: user modifies/clarifies the ongoing task (e.g., 'no, click the second one', 'make it lofi chill instead').\n")
+            append("- side_question: unrelated quick question (e.g., 'what time is it', 'who is Elon Musk') that should NOT cancel the task.\n")
+            append("- new_task: clearly unrelated new phone action replacing the old task.\n")
+        }
+        val prompt = "$taskBlock\n\nNEW UTTERANCE: $utterance"
+        val startedMs = System.currentTimeMillis()
+        val raw = runCatching {
+            when (provider.kind) {
+                ProviderKind.GEMINI -> callGeminiPlainText(provider, model, sysPrompt, prompt, screenshotBase64 = null, useRouterFormat = false)
+                ProviderKind.OPENAI_COMPATIBLE -> sendOpenAiRequest(
+                    url = resolveOpenAiUrl(provider.baseUrl),
+                    apiKey = provider.apiKey,
+                    model = model,
+                    sysPrompt = sysPrompt,
+                    prompt = prompt,
+                    useJsonMode = true,
+                    screenshotBase64 = null
+                ).let { extractOpenAiText(it).orEmpty() }
+                ProviderKind.ANTHROPIC -> callAnthropic(provider, model, sysPrompt, prompt)
+            }
+        }.getOrDefault("")
+        onRawResponse?.invoke("task_intent", raw, System.currentTimeMillis() - startedMs, false)
+
+        val obj = extractBestJsonObject(raw.replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), ""))
+            ?: return@withContext UtteranceIntent.NEW_TASK to ""
+        val intentRaw = obj["intent"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val note = obj["note"]?.jsonPrimitive?.contentOrNull.orEmpty().trim().take(120)
+        val intent = when (intentRaw) {
+            "cancel", "stop", "abort" -> UtteranceIntent.CANCEL
+            "correction", "modify", "update" -> UtteranceIntent.CORRECTION
+            "answer_to_question", "answer" -> UtteranceIntent.ANSWER_TO_QUESTION
+            "side_question", "question" -> UtteranceIntent.SIDE_QUESTION
+            "resume_task", "resume", "continue" -> UtteranceIntent.RESUME_TASK
+            else -> UtteranceIntent.NEW_TASK
+        }
+        intent to note
+    }
+
+    internal fun parseRouteDecision(raw: String): RouteDecision {
+        val cleaned = raw
+            .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+            .replace("```json", "")
+            .replace("```", "")
+            .trim()
+        val obj = extractBestJsonObject(cleaned)
+        if (obj != null) {
+            val routeStr = obj["route"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+            val reply = obj["reply"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                .replace(Regex("[*_#`]"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val reason = obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+            val kind = when (routeStr) {
+                "act", "action", "tool", "phone" -> ModelRouteKind.ACT
+                "ask_user", "ask", "clarify" -> ModelRouteKind.ASK_USER
+                else -> ModelRouteKind.ANSWER
+            }
+            return RouteDecision(kind, reply, reason)
+        }
+        // Fallback when model ignored JSON: default to ACT only if reply smells like a refusal/promise
+        val plain = cleaned.replace(Regex("[*_#`]"), "").replace(Regex("\\s+"), " ").trim()
+        return RouteDecision(ModelRouteKind.ANSWER, plain, "plain_fallback")
+    }
+
+    private fun resolveOpenAiUrl(baseUrl: String): String {
+        val base = baseUrl.trim().trimEnd('/')
+        if (base.isEmpty()) throw AiApiException("Missing base URL")
+        return if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+    }
+
     private fun buildConversationalSystemPrompt(assistantName: String, memoryContext: String): String {
         val safeName = assistantName.trim().ifBlank { "MiDive" }
         return buildString {
-            append("You are $safeName, a warm, sharp, natural human-sounding voice assistant. ")
+            append("You are $safeName, a warm, sharp, natural human-sounding voice assistant on the user's Android phone. ")
+            append(CommandRouter.TOOL_CAPABILITIES_SUMMARY).append(' ')
             append("Answer the user's question or request directly and accurately in 1 to 3 short spoken sentences (under 50 words unless they explicitly ask for more detail). ")
-            append("Explain clearly instead of telling them to search the web. ")
             append("When a screenshot or screen content is provided in the user message, you CAN see their screen — answer directly from it and never claim you cannot access their screen. ")
+            append("NEVER claim you cannot open apps, tap buttons, or control the phone if a tool above supports it. NEVER say you will perform an action later in plain text. ")
             append("No markdown, no bullet points, no URLs, no robotic phrasing. ")
             if (memoryContext.isNotBlank()) {
                 append("\nPERSISTENT USER MEMORY & PREFERENCES (ALWAYS FOLLOW THESE):\n")
@@ -132,7 +280,8 @@ class AiAgentClient {
         model: String,
         sysPrompt: String,
         prompt: String,
-        screenshotBase64: String? = null
+        screenshotBase64: String? = null,
+        useRouterFormat: Boolean = false
     ): String {
         val url = provider.baseUrl.trim()
             .ifEmpty { "https://generativelanguage.googleapis.com/v1/interactions" }
@@ -158,10 +307,13 @@ class AiAgentClient {
             } else {
                 put("input", prompt)
             }
+            if (useRouterFormat) {
+                put("response_format", GEMINI_ROUTER_FORMAT)
+            }
             put(
                 "generation_config",
                 buildJsonObject {
-                    put("max_output_tokens", 200)
+                    put("max_output_tokens", 240)
                     if (thinkingLevel != null) put("thinking_level", thinkingLevel)
                 }
             )
@@ -440,7 +592,55 @@ class AiAgentClient {
         memoryContext: String = "",
         recentConversation: List<Pair<MessageRole, String>> = emptyList(),
         onRawResponse: ((attempt: String, raw: String, latencyMs: Long, usedScreenshot: Boolean) -> Unit)? = null
-    ): AgentAction = withContext(Dispatchers.IO) {
+    ): AgentAction {
+        return nextActionWithTask(
+            provider = provider,
+            assistantName = assistantName,
+            command = command,
+            currentApp = currentApp,
+            screenJson = screenJson,
+            history = history,
+            stepIndex = stepIndex,
+            maxSteps = maxSteps,
+            taskContext = "",
+            bannedTargets = emptyList(),
+            screenWidth = 0,
+            screenHeight = 0,
+            screenshotWidth = 0,
+            screenshotHeight = 0,
+            screenUnchanged = screenUnchanged,
+            consecutiveScrolls = consecutiveScrolls,
+            repeatWarning = repeatWarning,
+            screenshotBase64 = screenshotBase64,
+            memoryContext = memoryContext,
+            recentConversation = recentConversation,
+            onRawResponse = onRawResponse
+        ).action
+    }
+
+    suspend fun nextActionWithTask(
+        provider: ProviderConfig,
+        assistantName: String,
+        command: String,
+        currentApp: String,
+        screenJson: String,
+        history: List<HistoryStep>,
+        stepIndex: Int,
+        maxSteps: Int,
+        taskContext: String = "",
+        bannedTargets: List<String> = emptyList(),
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
+        screenshotWidth: Int = 0,
+        screenshotHeight: Int = 0,
+        screenUnchanged: Boolean = false,
+        consecutiveScrolls: Int = 0,
+        repeatWarning: String = "",
+        screenshotBase64: String? = null,
+        memoryContext: String = "",
+        recentConversation: List<Pair<MessageRole, String>> = emptyList(),
+        onRawResponse: ((attempt: String, raw: String, latencyMs: Long, usedScreenshot: Boolean) -> Unit)? = null
+    ): AgentStepReply = withContext(Dispatchers.IO) {
         val model = provider.activeModel
         if (model.isEmpty()) throw AiApiException("Pick a model in Settings first.")
         if (!provider.hasKey) throw AiApiException("I need your ${provider.name} API key in Settings.")
@@ -453,6 +653,13 @@ class AiAgentClient {
             history = history,
             stepIndex = stepIndex,
             maxSteps = maxSteps,
+            taskContext = taskContext,
+            bannedTargets = bannedTargets,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            screenshotWidth = screenshotWidth,
+            screenshotHeight = screenshotHeight,
+            hasScreenshot = screenshotBase64 != null && provider.kind != ProviderKind.ANTHROPIC,
             screenUnchanged = screenUnchanged,
             consecutiveScrolls = consecutiveScrolls,
             repeatWarning = repeatWarning,
@@ -467,11 +674,11 @@ class AiAgentClient {
             System.currentTimeMillis() - firstStartMs,
             screenshotBase64 != null && provider.kind != ProviderKind.ANTHROPIC
         )
-        val parsedFirst = runCatching { parseAction(rawFirst) }
+        val parsedFirst = runCatching { parseStepReply(rawFirst) }
         if (parsedFirst.isSuccess) return@withContext parsedFirst.getOrThrow()
 
         // Automatic one-shot repair retry (text-only for reliability)
-        val repairPrompt = prompt + "\nIMPORTANT: Reply with ONLY one valid JSON object. Example: {\"action\":\"done\",\"summary\":\"All set.\"}"
+        val repairPrompt = prompt + "\nIMPORTANT: Reply with ONLY one valid JSON object. Example: {\"action\":\"wait\",\"ms\":1200,\"reason\":\"loading\"}"
         val secondStartMs = System.currentTimeMillis()
         val rawSecond = callProvider(provider, model, sysPrompt, repairPrompt, null, strictRetry = true)
         onRawResponse?.invoke(
@@ -480,7 +687,7 @@ class AiAgentClient {
             System.currentTimeMillis() - secondStartMs,
             false
         )
-        val parsedSecond = runCatching { parseAction(rawSecond) }
+        val parsedSecond = runCatching { parseStepReply(rawSecond) }
         if (parsedSecond.isSuccess) return@withContext parsedSecond.getOrThrow()
 
         throw AiApiException("Couldn't read the model's reply. Try again or switch model.")
@@ -515,28 +722,29 @@ class AiAgentClient {
                 append("Match the user's exact language: if Hindi/Devanagari -> reply in natural spoken Hindi (Devanagari script); if English -> casual natural English. Never reply in Hinglish/Romanized Hindi. ")
             }
             append("Output ONLY one valid JSON object with no markdown or commentary. ")
-            append("UI keys: id,cls,t(text),d(desc),res,f(c=click,e=edit,s=scroll,k=check,K=checked,x=focus,D=disabled,p=pw),xy([cx,cy]). ")
-            append("Valid JSON actions: {\"action\":\"click_node\",\"id\":1} | {\"action\":\"tap\",\"x\":0,\"y\":0} | {\"action\":\"type_text\",\"id\":1,\"text\":\"hi\"} | ")
+            append("UI keys: id,win(dlg/sys/ime),cls,t(text),d(desc),h(hint),res,f(c=click,e=edit,s=scroll,k=check,K=checked,x=focus,D=disabled,p=pw),xy([cx,cy]). ")
+            append("Valid JSON actions: {\"action\":\"click_node\",\"id\":1} | {\"action\":\"tap\",\"x\":0,\"y\":0,\"coord_space\":\"screen|image|norm\"} | ")
+            append("{\"action\":\"type_text\",\"id\":1,\"text\":\"hi\",\"submit\":true} | {\"action\":\"wait\",\"ms\":1500,\"reason\":\"loading\"} | ")
             append("{\"action\":\"scroll\",\"direction\":\"down\"} | {\"action\":\"back\"} | {\"action\":\"home\"} | ")
             append("{\"action\":\"open_app\",\"package_or_name\":\"YouTube\"} | {\"action\":\"close_app\",\"package_or_name\":\"YouTube\"} | ")
             append("{\"action\":\"take_screenshot\"} | {\"action\":\"open_setting\",\"setting\":\"accessibility\"} | ")
             append("{\"action\":\"save_memory\",\"note\":\"Always reply in Hindi\"} | {\"action\":\"forget_memory\",\"query\":\"Hindi\"} | ")
             append("{\"action\":\"highlight\",\"shape\":\"circle\",\"id\":1,\"label\":\"Click here\"} | ")
-            append("{\"action\":\"highlight\",\"shape\":\"box\",\"id\":1,\"label\":\"Tap here\"} | ")
-            append("{\"action\":\"highlight\",\"shape\":\"arrow\",\"id\":1,\"label\":\"Here\"} | ")
             append("{\"action\":\"ask_confirm\",\"reason\":\"...\"} | {\"action\":\"done\",\"summary\":\"...\"}. ")
+            append("OPTIONAL TASK MEMORY FIELDS (include on multi-step goals so you track progress): ")
+            append("\"plan\":[\"Step 1\",\"Step 2\"], \"current_step\":0, \"completed_step\":\"...\", \"fact\":\"...\". ")
             append("RULES: ")
-            append("1) NEVER open Chrome, Google, or any browser to search unless the user EXPLICITLY says 'search', 'google', 'look up', 'browse', or asks to open a website. For questions, explanations, definitions, ideas, or general requests, immediately return {\"action\":\"done\",\"summary\":\"<direct concise answer>\"}. ")
+            append("1) NEVER open Chrome, Google, or any browser to search unless the user EXPLICITLY says 'search', 'google', 'look up', 'browse', or asks to open a website. ")
             append("2) For taking/capturing a screenshot, ALWAYS use {\"action\":\"take_screenshot\"}. NEVER open the Camera app for a screenshot! ")
-            append("3) You CAN open ANY installed app (including Discord, WhatsApp, YouTube, Instagram, etc.) using {\"action\":\"open_app\",\"package_or_name\":\"<name>\"} even if it is not visible on the current screen. NEVER say you are not capable of opening an app without trying open_app first! For closing/exiting an app, ALWAYS use {\"action\":\"close_app\",\"package_or_name\":\"<app or current>\"}. ")
-            append("4) Check Hist and CURRENT screen state carefully before EVERY action! If a previous action succeeded (e.g. =>Closed, =>Screenshot taken, =>opened), NEVER claim you could not do it — confirm that you did it! For toggle/switch buttons (like Camera `front_1_camera switch` / `back_0_camera switch`), the label often shows the CURRENT active mode — NEVER click a switch button back and forth! Once you switch once, proceed to the next step (e.g. shutter button for a selfie) instead of toggling again. ")
-            append("5) If the user asks you to remember a preference or fact, use save_memory. If they ask to forget one, use forget_memory. ")
-            append("6) Check CURRENT APP first. Only claim something is already open if CURRENT APP matches it directly (never because a Home screen icon or list row mentions it). ")
-            append("7) Never scroll the home screen looking for Settings — use open_setting or open_app. ")
-            append("8) Do ONLY the exact minimum steps requested. Never click shutter, record, call, send, play, buy, or delete unless asked. ")
-            append("9) Never repeat the same action when the screen didn't change. ")
-            append("10) Ask confirm before payments, deletes, sending messages, or public posts. Keep summary concise and natural. ")
-            append("11) When the user asks WHERE to click/tap/find something, OR asks to draw/show a circle, square, box, arrow, or highlight on screen, do NOT click it — call {\"action\":\"highlight\",\"shape\":\"circle|box|arrow\",\"id\":<node id>,\"label\":\"Click here\"} (or x/y/width/height/end_x/end_y for freehand coordinates) so the user sees it visually!")
+            append("3) You CAN open ANY installed app (Discord, WhatsApp, YouTube, Instagram, etc.) using {\"action\":\"open_app\",\"package_or_name\":\"<name>\"} even if not visible on screen. Prefer open_app over hunting for icons on the launcher! ")
+            append("4) Check TASK GOAL, PLAN, COMPLETED STEPS, Hist, and CURRENT SCREEN carefully! On multi-step goals (e.g. 'open Discord and click my profile picture', 'open YouTube, search lofi music, play first result'), DO NOT stop after step 1! ")
+            append("5) CRITICAL: If an app shows a splash screen, blank screen, or nodes=0/loading, return {\"action\":\"wait\",\"ms\":1500,\"reason\":\"waiting for app to load\"}. NEVER return \"done\" saying 'once it loads I will...' or 'I'll click it later'! Only return \"done\" after ALL subgoals are actually verified complete on screen! ")
+            append("6) If a target element (like the Search icon, Profile picture, or Play button) is NOT listed in UI nodes OR a click_node did not change the screen, look at the ATTACHED SCREENSHOT and use {\"action\":\"tap\",\"x\":...,\"y\":...,\"coord_space\":\"norm\"} (0..1000 relative to the screenshot image!) — NEVER repeatedly click an unrelated logo or banned node! ")
+            append("7) For typing search queries, use type_text with \"submit\":true to press Search/Enter. ")
+            append("8) Check Hist for toggles (Camera front/back switch) — never toggle back and forth. ")
+            append("9) Do ONLY the requested steps. Never click pay/buy/delete/send/post without ask_confirm. ")
+            append("10) When the user asks WHERE to click or asks to draw circle/box/arrow/highlight, call {\"action\":\"highlight\",...}. ")
+            append("11) Keep summary concise and honest — never claim success for a step you did not verify.")
         }
     }
 
@@ -774,6 +982,13 @@ class AiAgentClient {
         history: List<HistoryStep>,
         stepIndex: Int,
         maxSteps: Int,
+        taskContext: String = "",
+        bannedTargets: List<String> = emptyList(),
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
+        screenshotWidth: Int = 0,
+        screenshotHeight: Int = 0,
+        hasScreenshot: Boolean = false,
         screenUnchanged: Boolean,
         consecutiveScrolls: Int,
         repeatWarning: String,
@@ -782,24 +997,42 @@ class AiAgentClient {
         val historyBlock = if (history.isEmpty()) {
             "none"
         } else {
-            history.takeLast(5).joinToString("\n") { step ->
+            history.takeLast(12).joinToString("\n") { step ->
                 "${step.index}.${step.actionSummary}=>${step.result}"
             }
         }
 
-        return buildString(screenJson.length + 340) {
+        return buildString(screenJson.length + 720) {
             if (recentConversation.isNotEmpty()) {
                 append("Recent chat:\n")
-                recentConversation.takeLast(4).forEach { (role, text) ->
-                    append(if (role == MessageRole.USER) "U:" else "A:").append(text.take(120)).append('\n')
+                recentConversation.takeLast(6).forEach { (role, text) ->
+                    append(if (role == MessageRole.USER) "U:" else "A:").append(text.take(140)).append('\n')
                 }
             }
-            append("Goal: ").append(command).append('\n')
+            if (taskContext.isNotBlank()) {
+                append(taskContext).append('\n')
+            } else {
+                append("Goal: ").append(command).append('\n')
+            }
             append("CURRENT APP: ").append(currentApp.ifBlank { "unknown" }).append('\n')
+            if (screenWidth > 0 && screenHeight > 0) {
+                append("SCREEN PX: ").append(screenWidth).append('x').append(screenHeight)
+                if (hasScreenshot && screenshotWidth > 0 && screenshotHeight > 0) {
+                    val sx = String.format(java.util.Locale.US, "%.3f", screenWidth.toFloat() / screenshotWidth)
+                    val sy = String.format(java.util.Locale.US, "%.3f", screenHeight.toFloat() / screenshotHeight)
+                    append(" | ATTACHED SCREENSHOT PX: ").append(screenshotWidth).append('x').append(screenshotHeight)
+                    append(" (scale_x=").append(sx).append(", scale_y=").append(sy)
+                    append("). Preferred tap: {\"action\":\"tap\",\"x\":0..1000,\"y\":0..1000,\"coord_space\":\"norm\"}")
+                }
+                append('\n')
+            }
             append("Step ").append(stepIndex).append('/').append(maxSteps)
-            if (screenUnchanged) append(" [Screen unchanged]")
-            if (consecutiveScrolls >= 2) append(" [Do NOT scroll again — use open_setting, open_app, back, or done]")
+            if (screenUnchanged) append(" [Screen UNCHANGED after last action — pick a DIFFERENT strategy!]")
+            if (consecutiveScrolls >= 3) append(" [Scrolling stopped showing new items — try back, open_app, or tap visually]")
             if (repeatWarning.isNotBlank()) append(" [").append(repeatWarning).append(']')
+            if (bannedTargets.isNotEmpty()) {
+                append("\nDO NOT REPEAT (already failed / no screen change): ").append(bannedTargets.joinToString("; "))
+            }
             append("\nHist:\n").append(historyBlock)
             append("\nUI:\n").append(screenJson)
             append("\nRespond with ONLY one JSON object.")
@@ -839,17 +1072,34 @@ class AiAgentClient {
         return root["output_text"]?.jsonPrimitive?.contentOrNull?.trim()
     }
 
-    private fun parseAction(rawText: String): AgentAction {
-        // Strip <think>...</think> reasoning tags and code fences
+    internal fun parseStepReply(rawText: String): AgentStepReply {
         val stripped = rawText
             .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
             .replace("```json", "")
             .replace("```", "")
             .trim()
-
         val obj = extractBestJsonObject(stripped)
             ?: throw AiApiException("Invalid JSON reply")
+        val action = parseActionFromObject(obj)
+        val plan = (obj["plan"] as? JsonArray)?.mapNotNull { el ->
+            el.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        }?.take(10)?.takeIf { it.isNotEmpty() }
+        val currentStep = readInt(obj, "current_step", "currentStep", "subgoal_index")
+        val completedStep = (obj["completed_step"]?.jsonPrimitive?.contentOrNull
+            ?: obj["completedStep"]?.jsonPrimitive?.contentOrNull)?.trim()?.takeIf { it.isNotEmpty() }
+        val fact = obj["fact"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        return AgentStepReply(
+            action = action,
+            plan = plan,
+            currentStep = currentStep,
+            completedStep = completedStep,
+            fact = fact
+        )
+    }
 
+    internal fun parseAction(rawText: String): AgentAction = parseStepReply(rawText).action
+
+    private fun parseActionFromObject(obj: JsonObject): AgentAction {
         val actionName = (
             obj["action"]?.jsonPrimitive?.contentOrNull
                 ?: obj["type"]?.jsonPrimitive?.contentOrNull
@@ -871,13 +1121,24 @@ class AiAgentClient {
             "tap" -> {
                 val x = readInt(obj, "x") ?: throw AiApiException("Missing tap x")
                 val y = readInt(obj, "y") ?: throw AiApiException("Missing tap y")
-                AgentAction.Tap(x = x, y = y, thought = thought)
+                val coordSpace = (obj["coord_space"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["coordSpace"]?.jsonPrimitive?.contentOrNull
+                    ?: "screen").trim().lowercase()
+                AgentAction.Tap(x = x, y = y, coordSpace = coordSpace, thought = thought)
             }
             "type_text", "type", "input" -> {
                 val id = readInt(obj, "id", "node_id")
                     ?: throw AiApiException("Missing input id")
                 val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                AgentAction.TypeText(id = id, text = text, thought = thought)
+                val submit = obj["submit"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true ||
+                    obj["press_enter"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true
+                AgentAction.TypeText(id = id, text = text, submit = submit, thought = thought)
+            }
+            "wait", "sleep", "pause" -> {
+                val ms = readInt(obj, "ms", "duration_ms", "duration") ?: 1500
+                val reason = (obj["reason"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["message"]?.jsonPrimitive?.contentOrNull).orEmpty().take(60)
+                AgentAction.Wait(ms = ms.coerceIn(250, 5000), reason = reason, thought = thought)
             }
             "scroll", "swipe" -> {
                 val dir = when (obj["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()) {
@@ -1074,6 +1335,39 @@ class AiAgentClient {
     }
 
     companion object {
+        private val GEMINI_ROUTER_FORMAT = buildJsonObject {
+            put("type", "text")
+            put("mime_type", "application/json")
+            put(
+                "schema",
+                buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put(
+                                "route",
+                                buildJsonObject {
+                                    put("type", "string")
+                                    put(
+                                        "enum",
+                                        buildJsonArray {
+                                            add(JsonPrimitive("answer"))
+                                            add(JsonPrimitive("act"))
+                                            add(JsonPrimitive("ask_user"))
+                                        }
+                                    )
+                                }
+                            )
+                            put("reply", buildJsonObject { put("type", "string") })
+                            put("reason", buildJsonObject { put("type", "string") })
+                        }
+                    )
+                    put("required", buildJsonArray { add(JsonPrimitive("route")) })
+                }
+            )
+        }
+
         private val GEMINI_RESPONSE_FORMAT = buildJsonObject {
             put("type", "text")
             put("mime_type", "application/json")
@@ -1094,6 +1388,7 @@ class AiAgentClient {
                                             add(JsonPrimitive("tap"))
                                             add(JsonPrimitive("click_node"))
                                             add(JsonPrimitive("type_text"))
+                                            add(JsonPrimitive("wait"))
                                             add(JsonPrimitive("scroll"))
                                             add(JsonPrimitive("back"))
                                             add(JsonPrimitive("home"))
@@ -1113,6 +1408,7 @@ class AiAgentClient {
                             put("id", buildJsonObject { put("type", "integer") })
                             put("x", buildJsonObject { put("type", "integer") })
                             put("y", buildJsonObject { put("type", "integer") })
+                            put("coord_space", buildJsonObject { put("type", "string") })
                             put("width", buildJsonObject { put("type", "integer") })
                             put("height", buildJsonObject { put("type", "integer") })
                             put("end_x", buildJsonObject { put("type", "integer") })
@@ -1120,6 +1416,8 @@ class AiAgentClient {
                             put("shape", buildJsonObject { put("type", "string") })
                             put("label", buildJsonObject { put("type", "string") })
                             put("text", buildJsonObject { put("type", "string") })
+                            put("submit", buildJsonObject { put("type", "boolean") })
+                            put("ms", buildJsonObject { put("type", "integer") })
                             put("note", buildJsonObject { put("type", "string") })
                             put("query", buildJsonObject { put("type", "string") })
                             put(
@@ -1141,6 +1439,16 @@ class AiAgentClient {
                             put("setting", buildJsonObject { put("type", "string") })
                             put("reason", buildJsonObject { put("type", "string") })
                             put("summary", buildJsonObject { put("type", "string") })
+                            put(
+                                "plan",
+                                buildJsonObject {
+                                    put("type", "array")
+                                    put("items", buildJsonObject { put("type", "string") })
+                                }
+                            )
+                            put("current_step", buildJsonObject { put("type", "integer") })
+                            put("completed_step", buildJsonObject { put("type", "string") })
+                            put("fact", buildJsonObject { put("type", "string") })
                         }
                     )
                     put("required", buildJsonArray { add(JsonPrimitive("action")) })

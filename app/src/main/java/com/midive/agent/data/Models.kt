@@ -335,6 +335,7 @@ data class AgentSettings(
     val speechEngine: SpeechEngine = SpeechEngine.AUTO,
     val localWhisperModelId: String = DEFAULT_LOCAL_WHISPER_MODEL,
     val visionMode: VisionMode = VisionMode.AUTO,
+    val maxStepBudget: Int = AgentTask.DEFAULT_STEP_BUDGET,
     val showListeningPill: Boolean = false,
     val showCursor: Boolean = true,
     val screenGuidanceEnabled: Boolean = true,
@@ -399,6 +400,7 @@ sealed interface AgentAction {
     data class Tap(
         val x: Int,
         val y: Int,
+        val coordSpace: String = "screen",
         override val thought: String = ""
     ) : AgentAction
 
@@ -410,6 +412,13 @@ sealed interface AgentAction {
     data class TypeText(
         val id: Int,
         val text: String,
+        val submit: Boolean = false,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class Wait(
+        val ms: Int = 1500,
+        val reason: String = "",
         override val thought: String = ""
     ) : AgentAction
 
@@ -518,12 +527,16 @@ data class UiNodeItem(
     val isClickable: Boolean,
     val isEditable: Boolean,
     val isScrollable: Boolean,
-    val isPassword: Boolean
+    val isPassword: Boolean,
+    val hintText: String = "",
+    val windowId: Int = -1,
+    val windowType: String = "app"
 ) {
     fun displayLabel(): String {
         return when {
             text.isNotBlank() -> text.trim().take(28)
             description.isNotBlank() -> description.trim().take(28)
+            hintText.isNotBlank() -> hintText.trim().take(28)
             viewId.isNotBlank() -> humanizeViewId(viewId)
             isEditable -> "input field"
             isScrollable -> "list"
@@ -554,7 +567,10 @@ class ScreenSnapshot(
     val hitMaxDepth: Boolean = false,
     val windowSource: String = "active",
     val windowCount: Int = 1,
-    val interactiveWindowCount: Int = 1
+    val interactiveWindowCount: Int = 1,
+    val scannedNodeCount: Int = 0,
+    val maxDepthSeen: Int = 0,
+    val windowPackages: List<String> = emptyList()
 ) {
     fun nodeForId(id: Int): AccessibilityNodeInfo? = nodeRefs[id]
 
@@ -574,20 +590,23 @@ class ScreenSnapshot(
         val password = nodes.count { it.isPassword }
         val sampleLabels = nodes.asSequence()
             .filter { !it.isPassword }
-            .mapNotNull { n -> (n.text.ifBlank { n.description }).trim().take(24).takeIf { it.isNotEmpty() } }
+            .mapNotNull { n -> (n.text.ifBlank { n.description.ifBlank { n.hintText } }).trim().take(24).takeIf { it.isNotEmpty() } }
             .distinct()
-            .take(12)
+            .take(14)
             .joinToString(" | ")
         return buildString {
             append("app=").append(appLabel.ifBlank { "-" }).append(" (").append(packageName.ifBlank { "unknown" }).append(")")
             append(" screen=").append(screenWidth).append('x').append(screenHeight)
             append(" win=").append(windowSource).append(" (").append(interactiveWindowCount).append('/').append(windowCount).append(")")
             append(" nodes=").append(nodes.size)
+            if (scannedNodeCount > nodes.size) append('/').append(scannedNodeCount)
+            append(" maxDepth=").append(maxDepthSeen)
             append(" [c=").append(clickable).append(" e=").append(editable).append(" s=").append(scrollable).append(" p=").append(password).append(']')
             if (truncatedByNodeCap) append(" [NODE_CAP_HIT]")
             if (hitMaxDepth) append(" [DEPTH_CAP_HIT]")
             if (unchanged) append(" [UNCHANGED]")
             append(" hash=").append(compactJson.hashCode())
+            if (windowPackages.size > 1) append("\nwins: ").append(windowPackages.joinToString(", "))
             if (sampleLabels.isNotBlank()) append("\nlabels: ").append(sampleLabels)
         }
     }

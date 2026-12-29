@@ -73,9 +73,11 @@ import com.midive.agent.R
 import com.midive.agent.agent.AgentUiState
 import com.midive.agent.data.AgentSession
 import com.midive.agent.data.AgentStatus
+import com.midive.agent.data.AgentTask
 import com.midive.agent.data.MessageRole
 import com.midive.agent.data.ProviderConfig
 import com.midive.agent.data.SessionMessage
+import com.midive.agent.data.TaskStatus
 import com.midive.agent.data.modelInfoFor
 import com.midive.agent.ui.theme.LocalMiDivePalette
 import com.midive.agent.util.PermissionStatus
@@ -91,8 +93,11 @@ fun HomeScreen(
     activeProvider: ProviderConfig?,
     sessions: List<AgentSession>,
     activeSession: AgentSession?,
+    activeTask: AgentTask? = null,
     onMicTap: () -> Unit,
     onRunCommand: (String) -> Unit,
+    onResumeTask: () -> Unit = {},
+    onDismissTask: () -> Unit = {},
     onNewSession: () -> Unit,
     onOpenSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
@@ -298,6 +303,67 @@ fun HomeScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Paused / waiting persisted task bar (survives app/service restarts; asks before resuming)
+            val resumable = activeTask?.takeIf {
+                (it.status == TaskStatus.PAUSED || it.status == TaskStatus.WAITING_USER) &&
+                    !state.isRunning &&
+                    !state.isListening
+            }
+            AnimatedVisibility(
+                visible = resumable != null,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(140))
+            ) {
+                if (resumable != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = resumable.originalGoal,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Step ${resumable.lastStepIndex}/${resumable.stepBudget} · Paused",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = palette.muted,
+                                maxLines = 1
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.canvas)
+                                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                .clickable(onClick = onDismissTask)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("Dismiss", style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.primaryBg)
+                                .clickable(onClick = onResumeTask)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("Resume", style = MaterialTheme.typography.labelMedium, color = palette.primaryFg)
                         }
                     }
                 }

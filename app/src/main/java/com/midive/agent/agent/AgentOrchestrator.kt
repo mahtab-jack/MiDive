@@ -1,18 +1,22 @@
 package com.midive.agent.agent
 
+import com.midive.agent.accessibility.CoordinateMapper
 import com.midive.agent.accessibility.MiDiveAccessibilityService
 import com.midive.agent.ai.AiAgentClient
 import com.midive.agent.data.AgentAction
 import com.midive.agent.data.AgentStatus
+import com.midive.agent.data.AgentTask
 import com.midive.agent.data.ConfirmRequest
-import com.midive.agent.data.HistoryStep
 import com.midive.agent.data.HighlightShape
 import com.midive.agent.data.HighlightStyle
-import com.midive.agent.data.MAX_AGENT_STEPS
+import com.midive.agent.data.HistoryStep
 import com.midive.agent.data.MessageRole
 import com.midive.agent.data.ReplyLanguage
 import com.midive.agent.data.ScreenSnapshot
 import com.midive.agent.data.SettingsStore
+import com.midive.agent.data.TaskStatus
+import com.midive.agent.data.TaskStore
+import com.midive.agent.data.UtteranceIntent
 import com.midive.agent.data.VisionMode
 import com.midive.agent.data.VoiceEngine
 import com.midive.agent.debug.LogEntryKind
@@ -29,13 +33,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.coroutines.resume
 
 class AgentOrchestrator(
     private val settingsStore: SettingsStore,
     private val voiceController: VoiceController,
     private val aiClient: AiAgentClient = AiAgentClient(),
-    private val runLogStore: RunLogStore? = null
+    private val runLogStore: RunLogStore? = null,
+    private val taskStore: TaskStore? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val bargeInMonitor = BargeInMonitor()
@@ -55,11 +61,48 @@ class AgentOrchestrator(
         aiClient.prewarm(settingsStore.settings.value.activeProvider)
     }
 
+    fun resumeActiveTask(inputSource: String = "ui_resume") {
+        val task = taskStore?.activeTask?.value ?: return
+        if (MiDiveAccessibilityService.instance == null) {
+            AgentStateHolder.setError("Turn on Accessibility first so I can resume.")
+            return
+        }
+        val extended = if (task.lastStepIndex >= task.stepBudget) {
+            taskStore.update {
+                it.copy(
+                    stepBudget = (it.stepBudget + AgentTask.BUDGET_INCREMENT).coerceAtMost(60),
+                    status = TaskStatus.ACTIVE,
+                    pendingQuestion = ""
+                )
+            } ?: task
+        } else {
+            taskStore.update {
+                it.copy(status = TaskStatus.ACTIVE, pendingQuestion = "")
+            } ?: task
+        }
+
+        val runId = startRunLog("Resume: ${extended.originalGoal}", inputSource)
+        runLogStore?.setRoute(runId, "resume_task", "taskId=${extended.id} fromStep=${extended.lastStepIndex}/${extended.stepBudget}")
+        AgentStateHolder.beginRun(extended.originalGoal)
+        activeJob = scope.launch {
+            runAiLoop(
+                command = extended.originalGoal,
+                sessionId = extended.sessionId.ifBlank { settingsStore.ensureActiveSession(extended.originalGoal).id },
+                runId = runId,
+                initialTask = extended,
+                startFromStep = extended.lastStepIndex + 1
+            )
+        }
+    }
+
+    fun dismissActiveTask() {
+        taskStore?.dismiss()
+    }
+
     fun startCommand(rawCommand: String, inputSource: String = "voice") {
         val command = rawCommand.trim()
         if (command.isEmpty()) return
 
-        // Guard only accidental sub-second double-triggers (never ignore deliberate retries!)
         val now = System.currentTimeMillis()
         if (command.equals(lastCommandText, ignoreCase = true) && now - lastCommandTimeMs < 550L) {
             return
@@ -67,58 +110,167 @@ class AgentOrchestrator(
         lastCommandText = command
         lastCommandTimeMs = now
 
-        // Snapshot any unfinished previous reply BEFORE stop() cancels active speech/coroutines!
+        // Explicit immediate Stop / Cancel always halts right away.
+        if (CommandRouter.isStopCommand(command)) {
+            val hadTask = taskStore?.activeTask?.value != null
+            stop(reason = "user_stop_command", cancelTask = true)
+            val runId = startRunLog(command, inputSource)
+            runLogStore?.setRoute(runId, "stop_command", "hadTask=$hadTask")
+            val session = settingsStore.ensureActiveSession(command)
+            settingsStore.appendMessage(session.id, MessageRole.USER, command)
+            val reply = localizedText(command, en = "Stopped.", hi = "रोक दिया।")
+            finishWithSummary(session.id, reply, stopReason = "user_stop_command", runId = runId)
+            return
+        }
+
         val interruptedReply = if (!lastReplyCompleted && lastFullReply.isNotBlank()) lastFullReply else ""
         val interruptedCommand = lastReplyCommand
-        val isResumeRequest = isContinuePreviousCommand(command)
+        val existingTask = taskStore?.activeTask?.value?.takeIf { it.isResumable }
 
+        // Pause any currently running coroutine WITHOUT deleting an existing resumable task yet.
         val hadActiveRun = activeRunId != null
-        stop(reason = "cancelled_by_new_command")
+        stop(reason = "superseded_by_new_command", cancelTask = false)
 
-        val initSettings = settingsStore.settings.value
-        val initProvider = initSettings.activeProvider
-        val runId = runLogStore?.startRun(
-            transcript = command,
-            inputSource = inputSource,
-            providerName = initProvider?.name.orEmpty(),
-            model = initProvider?.activeModel.orEmpty(),
-            visionMode = initSettings.visionMode.name,
-            speechEngine = initSettings.speechEngine.name
-        )
-        activeRunId = runId
+        val runId = startRunLog(command, inputSource)
         if (hadActiveRun) {
-            runLogStore?.addEntry(runId, 0, LogEntryKind.INFO, "Replaced previous active run")
+            runLogStore?.addEntry(runId, 0, LogEntryKind.INFO, "Paused previous active run to evaluate utterance")
         }
 
-        // 0. Clear highlight annotation if asked
-        if (isClearHighlightCommand(command)) {
-            runLogStore?.setRoute(runId, "shortcut_clear_highlight", "Matched clear-highlight phrase")
-            AgentStateHolder.clearHighlight()
-            val session = settingsStore.ensureActiveSession(command)
-            settingsStore.appendMessage(session.id, MessageRole.USER, command)
-            AgentStateHolder.beginRun(command)
-            activeJob = scope.launch {
-                val reply = localizedText(command, en = "Cleared.", hi = "हटा दिया।")
-                runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "clearHighlight ok")
-                finishWithSummary(session.id, reply, stopReason = "shortcut_done", runId = runId)
-            }
+        // If an ongoing/paused task exists, classify utterance before overwriting or cancelling it!
+        if (existingTask != null) {
+            handleWithActiveTask(command, existingTask, runId, interruptedReply, interruptedCommand)
             return
         }
 
-        // 0.0 Resume unfinished previous reply immediately when asked
-        if (isResumeRequest && lastFullReply.isNotBlank()) {
-            runLogStore?.setRoute(runId, "shortcut_resume_reply", "Resumed unfinished reply")
+        dispatchFreshCommand(command, runId, interruptedReply, interruptedCommand)
+    }
+
+    private fun handleWithActiveTask(
+        command: String,
+        task: AgentTask,
+        runId: String?,
+        interruptedReply: String,
+        interruptedCommand: String
+    ) {
+        // Fast unambiguous local checks before calling classifier LLM
+        if (CommandRouter.isResumeTaskCommand(command) ||
+            (task.status == TaskStatus.WAITING_USER && CommandRouter.looksLikeYes(command))
+        ) {
+            finishRunLog(runId, "forwarded_to_resume", "")
+            resumeActiveTask(inputSource = "voice_resume")
+            return
+        }
+        if (task.status == TaskStatus.WAITING_USER && CommandRouter.looksLikeNo(command)) {
+            taskStore?.markCompleted(TaskStatus.CANCELLED)
+            runLogStore?.setRoute(runId, "cancel_waiting_task", "User declined to continue task")
             val session = settingsStore.ensureActiveSession(command)
             settingsStore.appendMessage(session.id, MessageRole.USER, command)
-            AgentStateHolder.beginRun(command)
-            activeJob = scope.launch {
-                AgentStateHolder.setHeard("\"$command\"")
-                finishWithSummary(session.id, lastFullReply, alreadyAppended = true, stopReason = "shortcut_done", runId = runId)
-            }
+            val reply = localizedText(command, en = "Okay, cancelled the task.", hi = "ठीक है, टास्क रद्द कर दिया।")
+            finishWithSummary(session.id, reply, stopReason = "user_cancelled_task", runId = runId)
             return
         }
 
-        // 0A. Direct persistent memory & reply language commands (saved in app storage, zero tokens!)
+        val settings = settingsStore.settings.value
+        val provider = settings.activeProvider
+        if (provider == null || !provider.hasKey) {
+            dispatchFreshCommand(command, runId, interruptedReply, interruptedCommand)
+            return
+        }
+
+        // Keep task paused safely while classifying.
+        taskStore?.pause()
+
+        activeJob = scope.launch {
+            val (intent, note) = runCatching {
+                aiClient.classifyUtteranceWithActiveTask(
+                    provider = provider,
+                    taskBlock = task.toPromptBlock(),
+                    utterance = command,
+                    onRawResponse = { attempt, raw, latencyMs, usedShot ->
+                        runLogStore?.addEntry(runId, 0, LogEntryKind.MODEL_RAW, "$attempt (${latencyMs}ms, shot=$usedShot)", raw)
+                    }
+                )
+            }.getOrDefault(UtteranceIntent.NEW_TASK to "")
+
+            runLogStore?.addEntry(runId, 0, LogEntryKind.INFO, "Task utterance intent=${intent.name}", note)
+
+            when (intent) {
+                UtteranceIntent.CANCEL -> {
+                    taskStore?.markCompleted(TaskStatus.CANCELLED)
+                    runLogStore?.setRoute(runId, "task_cancel", "Cancelled task ${task.id}")
+                    val session = settingsStore.ensureActiveSession(command)
+                    settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                    val reply = localizedText(command, en = "Okay, stopped that task.", hi = "ठीक है, वह काम रोक दिया।")
+                    finishWithSummary(session.id, reply, stopReason = "user_cancelled_task", runId = runId)
+                }
+
+                UtteranceIntent.RESUME_TASK, UtteranceIntent.CONTINUE_BUDGET -> {
+                    finishRunLog(runId, "forwarded_to_resume", "")
+                    resumeActiveTask(inputSource = "voice_resume")
+                }
+
+                UtteranceIntent.ANSWER_TO_QUESTION -> {
+                    val updated = taskStore?.update {
+                        it.withStepUpdate(fact = "User answered: $command").copy(
+                            pendingQuestion = "",
+                            status = TaskStatus.ACTIVE
+                        )
+                    } ?: task
+                    runLogStore?.setRoute(runId, "task_answer", "Recorded answer and resuming task")
+                    val session = settingsStore.ensureActiveSession(command)
+                    settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                    AgentStateHolder.beginRun(updated.originalGoal)
+                    runAiLoop(updated.originalGoal, updated.sessionId.ifBlank { session.id }, runId, updated, startFromStep = updated.lastStepIndex + 1)
+                }
+
+                UtteranceIntent.CORRECTION -> {
+                    val updatedGoal = "${task.originalGoal} (Update: $command)"
+                    val updated = taskStore?.update {
+                        it.withStepUpdate(fact = "Correction: $command").copy(
+                            originalGoal = updatedGoal,
+                            pendingQuestion = "",
+                            status = TaskStatus.ACTIVE
+                        )
+                    } ?: task.copy(originalGoal = updatedGoal)
+                    runLogStore?.setRoute(runId, "task_correction", "Applied correction and resuming task")
+                    val session = settingsStore.ensureActiveSession(command)
+                    settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                    AgentStateHolder.beginRun(updated.originalGoal)
+                    runAiLoop(updated.originalGoal, updated.sessionId.ifBlank { session.id }, runId, updated, startFromStep = updated.lastStepIndex + 1)
+                }
+
+                UtteranceIntent.SIDE_QUESTION -> {
+                    runLogStore?.setRoute(runId, "side_question_task_paused", "Preserved task: ${task.originalGoal}")
+                    val session = settingsStore.ensureActiveSession(command)
+                    settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                    AgentStateHolder.beginRun(command)
+                    AgentStateHolder.setThinking(1)
+                    runConversationalQa(
+                        command = command,
+                        sessionId = session.id,
+                        runId = runId,
+                        wantsScreen = CommandRouter.isVisualScreenQuestion(command),
+                        interruptedReply = "",
+                        interruptedCommand = "",
+                        pausedTaskHint = task.originalGoal
+                    )
+                }
+
+                UtteranceIntent.NEW_TASK -> {
+                    taskStore?.markCompleted(TaskStatus.CANCELLED)
+                    dispatchFreshCommand(command, runId, interruptedReply, interruptedCommand)
+                }
+            }
+        }
+    }
+
+    private fun dispatchFreshCommand(
+        command: String,
+        runId: String?,
+        interruptedReply: String,
+        interruptedCommand: String
+    ) {
+        // 0A. Persistent memory & reply language shortcuts (0 tokens)
         val memoryHandled = tryHandleMemoryCommand(command)
         if (memoryHandled != null) {
             runLogStore?.setRoute(runId, "shortcut_memory", "Handled locally (0 tokens)")
@@ -127,476 +279,298 @@ class AgentOrchestrator(
             AgentStateHolder.beginRun(command)
             activeJob = scope.launch {
                 AgentStateHolder.setHeard("\"$command\"")
-                delay(180L)
+                delay(140L)
                 runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "memory update ok", memoryHandled)
                 finishWithSummary(session.id, memoryHandled, stopReason = "shortcut_done", runId = runId)
             }
             return
         }
 
-        // 0B. Direct screenshot shortcut (instant, NEVER opens Camera!)
-        if (isScreenshotCommand(command)) {
-            if (MiDiveAccessibilityService.instance == null) {
-                runLogStore?.setRoute(runId, "blocked_no_accessibility", "Screenshot shortcut requires Accessibility")
-                finishRunLog(runId, "blocked_no_accessibility", "Turn on Accessibility first so I can take a screenshot.")
-                AgentStateHolder.setError("Turn on Accessibility first so I can take a screenshot.")
-                return
-            }
-            runLogStore?.setRoute(runId, "shortcut_screenshot", "Matched screenshot phrase")
-            val session = settingsStore.ensureActiveSession(command)
-            settingsStore.appendMessage(session.id, MessageRole.USER, command)
-            AgentStateHolder.beginRun(command)
-            activeJob = scope.launch {
-                AgentStateHolder.setHeard("\"$command\"")
-                AgentStateHolder.setActing(1, "Taking screenshot")
-                val service = MiDiveAccessibilityService.instance ?: run {
-                    finishRunLog(runId, "accessibility_disconnected", "")
-                    return@launch
-                }
-                val startMs = System.currentTimeMillis()
-                val res = service.performAction(AgentAction.TakeScreenshot(), null)
-                runLogStore?.addEntry(
-                    runId,
-                    1,
-                    LogEntryKind.EXECUTION,
-                    "TakeScreenshot success=${res.success} (${System.currentTimeMillis() - startMs}ms)",
-                    res.detail
-                )
-                val reply = if (res.success) {
-                    localizedText(command, en = "Done, took a screenshot.", hi = "हो गया, स्क्रीनशॉट ले लिया।")
-                } else {
-                    res.detail.ifBlank { "Could not take a screenshot." }
-                }
-                finishWithSummary(session.id, reply, stopReason = if (res.success) "screenshot_done" else "execution_failed", runId = runId)
-            }
-            return
-        }
-
-        // 0C. Direct close-app shortcut (instant, verifies exit, never falsely claims failure!)
-        val directCloseTarget = extractDirectCloseApp(command)
-        if (directCloseTarget != null) {
-            if (MiDiveAccessibilityService.instance == null) {
-                runLogStore?.setRoute(runId, "blocked_no_accessibility", "Close-app shortcut requires Accessibility")
-                finishRunLog(runId, "blocked_no_accessibility", "Turn on Accessibility first so I can close apps.")
-                AgentStateHolder.setError("Turn on Accessibility first so I can close apps.")
-                return
-            }
-            runLogStore?.setRoute(runId, "shortcut_close_app", "target=\"$directCloseTarget\"")
-            val session = settingsStore.ensureActiveSession(command)
-            settingsStore.appendMessage(session.id, MessageRole.USER, command)
-            AgentStateHolder.beginRun(command)
-            activeJob = scope.launch {
-                AgentStateHolder.setHeard("\"$command\"")
-                val label = directCloseTarget.ifBlank { "app" }.replaceFirstChar { it.titlecase() }
-                AgentStateHolder.setActing(1, "Closing $label")
-                val service = MiDiveAccessibilityService.instance ?: run {
-                    finishRunLog(runId, "accessibility_disconnected", "")
-                    return@launch
-                }
-                val snap = withContext(Dispatchers.Default) { service.captureSnapshot() }
-                if (snap != null) {
-                    runLogStore?.addEntry(runId, 1, LogEntryKind.SNAPSHOT, "Pre-close snapshot", snap.debugSummary())
-                }
-                val execStartMs = System.currentTimeMillis()
-                val res = try {
-                    service.performAction(AgentAction.CloseApp(directCloseTarget), snap)
-                } finally {
-                    snap?.release()
-                }
-                runLogStore?.addEntry(
-                    runId,
-                    1,
-                    LogEntryKind.EXECUTION,
-                    "CloseApp($directCloseTarget) success=${res.success} (${System.currentTimeMillis() - execStartMs}ms)",
-                    res.detail
-                )
-                val reply = when {
-                    res.success && res.detail.startsWith("Closed", ignoreCase = true) -> {
-                        val closedName = res.detail.removePrefix("Closed").trim().ifBlank { label }
-                        localizedText(command, en = "Done, closed $closedName.", hi = "हो गया, $closedName बंद कर दिया।")
-                    }
-                    res.success && res.detail.contains("not open", ignoreCase = true) -> {
-                        localizedText(command, en = "$label doesn't seem to be open right now.", hi = "$label अभी खुला नहीं है।")
-                    }
-                    res.success && res.detail.contains("home", ignoreCase = true) -> {
-                        localizedText(command, en = "You're already on the home screen.", hi = "आप पहले से होम स्क्रीन पर हैं।")
-                    }
-                    res.success -> res.detail
-                    else -> res.detail.ifBlank { "Could not close $label." }
-                }
-                finishWithSummary(session.id, reply, stopReason = if (res.success) "close_only_done" else "execution_failed", runId = runId)
-            }
-            return
-        }
-
-        // 0D. Direct Q&A + Visual Screen Q&A router (default for non-phone-control & non-search prompts!)
-        val visualQuestion = isVisualScreenQuestion(command)
-        if (visualQuestion || shouldAnswerConversationally(command)) {
-            val settings = settingsStore.settings.value
-            val provider = settings.activeProvider
-            if (provider != null && provider.hasKey) {
-                runLogStore?.setRoute(
-                    runId,
-                    if (visualQuestion) "visual_screen_qa" else "conversational_qa",
-                    "visualQuestion=$visualQuestion, visionMode=${settings.visionMode}, appInForeground=${AgentStateHolder.state.value.isAppInForeground}"
-                )
+        // 0B. Unambiguous local shortcuts (English + Hindi)
+        val shortcut = CommandRouter.matchUnambiguousShortcut(command)
+        when (shortcut) {
+            LocalRouteMatch.ClearHighlight -> {
+                runLogStore?.setRoute(runId, "shortcut_clear_highlight", "Matched clear-highlight phrase")
+                AgentStateHolder.clearHighlight()
                 val session = settingsStore.ensureActiveSession(command)
-                val recentHistory = settingsStore.recentConversationTurns(session.id, limit = 6)
-                val memoryContext = settingsStore.memoryContextBlock()
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val reply = localizedText(command, en = "Cleared.", hi = "हटा दिया।")
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "clearHighlight ok")
+                    finishWithSummary(session.id, reply, stopReason = "shortcut_done", runId = runId)
+                }
+                return
+            }
+
+            LocalRouteMatch.ResumeReply -> {
+                if (lastFullReply.isNotBlank()) {
+                    runLogStore?.setRoute(runId, "shortcut_resume_reply", "Repeated last reply")
+                    val session = settingsStore.ensureActiveSession(command)
+                    settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                    AgentStateHolder.beginRun(command)
+                    activeJob = scope.launch {
+                        AgentStateHolder.setHeard("\"$command\"")
+                        finishWithSummary(session.id, lastFullReply, alreadyAppended = true, stopReason = "shortcut_done", runId = runId)
+                    }
+                    return
+                }
+            }
+
+            LocalRouteMatch.Screenshot -> {
+                if (MiDiveAccessibilityService.instance == null) {
+                    runLogStore?.setRoute(runId, "blocked_no_accessibility", "Screenshot requires Accessibility")
+                    finishRunLog(runId, "blocked_no_accessibility", "Turn on Accessibility first so I can take a screenshot.")
+                    AgentStateHolder.setError("Turn on Accessibility first so I can take a screenshot.")
+                    return
+                }
+                runLogStore?.setRoute(runId, "shortcut_screenshot", "Matched screenshot phrase")
+                val session = settingsStore.ensureActiveSession(command)
                 settingsStore.appendMessage(session.id, MessageRole.USER, command)
                 AgentStateHolder.beginRun(command)
                 activeJob = scope.launch {
                     AgentStateHolder.setHeard("\"$command\"")
-                    delay(120L)
-                    AgentStateHolder.setThinking(1)
-                    try {
-                        val svc = MiDiveAccessibilityService.instance
-                        val wantsScreen = visualQuestion ||
-                            (settings.visionMode == VisionMode.ALWAYS && !AgentStateHolder.state.value.isAppInForeground) ||
-                            (settings.visionMode == VisionMode.ALWAYS && Regex("\\b(?:this|here|screen|page|post|photo|image|pic|picture|video|chat|message|text|error|button|menu|app)\\b", RegexOption.IGNORE_CASE).containsMatchIn(command))
-
-                        if (visualQuestion && svc == null) {
-                            val errReply = localizedText(
-                                command,
-                                en = "Turn on Accessibility in Permissions so I can see your screen.",
-                                hi = "मेरी स्क्रीन देखने के लिए कृपया Permissions में Accessibility चालू करें।"
-                            )
-                            finishWithSummary(session.id, errReply, stopReason = "blocked_no_accessibility", runId = runId)
-                            return@launch
-                        }
-
-                        var screenTextSummary = ""
-                        val shotData = if (wantsScreen && svc != null) {
-                            val snap = withContext(Dispatchers.Default) { svc.captureSnapshot() }
-                            val safe = snap == null || isSafeForScreenshot(snap)
-                            if (snap != null) {
-                                runLogStore?.addEntry(
-                                    runId,
-                                    1,
-                                    LogEntryKind.SNAPSHOT,
-                                    "QA screen snapshot (safeForShot=$safe)",
-                                    snap.debugSummary()
-                                )
-                                val appName = snap.appLabel.ifBlank { snap.packageName }
-                                val visibleItems = snap.nodes.asSequence()
-                                    .mapNotNull { n -> (n.text.ifBlank { n.description }).trim().takeIf { it.isNotEmpty() } }
-                                    .distinct()
-                                    .take(40)
-                                    .joinToString(" | ")
-                                screenTextSummary = "Current app: $appName. Visible text on screen: $visibleItems"
-                            }
-                            snap?.release()
-                            if (safe && settings.visionMode != VisionMode.OFF) {
-                                captureCleanScreenshotData(svc).also { shot ->
-                                    if (shot != null) {
-                                        runLogStore?.addEntry(
-                                            runId,
-                                            1,
-                                            LogEntryKind.INFO,
-                                            "Screenshot captured ${shot.originalWidth}x${shot.originalHeight} -> ${shot.scaledWidth}x${shot.scaledHeight} (${shot.byteCount}B)"
-                                        )
-                                    } else {
-                                        runLogStore?.addEntry(runId, 1, LogEntryKind.INFO, "Screenshot capture returned null (API<30 or FLAG_SECURE)")
-                                    }
-                                }
-                            } else null
-                        } else null
-                        val shotB64 = shotData?.base64
-
-                        val basePrompt = when {
-                            wantsScreen && shotB64 != null && screenTextSummary.isNotBlank() ->
-                                "A live screenshot of the user's Android screen is attached. ($screenTextSummary). Answer directly using the screenshot: $command"
-                            wantsScreen && shotB64 != null ->
-                                "A live screenshot of the user's Android screen is attached. Answer directly using the screenshot: $command"
-                            wantsScreen && screenTextSummary.isNotBlank() ->
-                                "The user's current Android screen content is: $screenTextSummary. Answer directly based on this screen: $command"
-                            else -> command
-                        }
-                        val promptText = if (interruptedReply.isNotBlank()) {
-                            "NOTE: Your previous response (to \"$interruptedCommand\") was interrupted before finishing. " +
-                                "Previous unfinished response: \"$interruptedReply\". " +
-                                "Now the user says: \"$basePrompt\". " +
-                                "Decide intelligently: if the user's new message completely replaces the topic, just answer the new message cleanly. " +
-                                "If the new message is related, a quick aside, or asks to keep going, answer the new request AND smoothly finish the relevant part of the previous response."
-                        } else {
-                            basePrompt
-                        }
-
-                        val useSingleTtsCall = settings.ttsEnabled && settings.voiceEngine == VoiceEngine.GEMINI_TTS
-                        val displayAcc = StringBuilder()
-                        val speakBuf = StringBuilder()
-                        val revealedAcc = StringBuilder()
-                        var firstChunkEnqueued = false
-                        var bargeInStartedForReply = false
-                        var savedFinal = false
-
-                        val enqueueWithSync: (String) -> Unit = { chunk ->
-                            firstChunkEnqueued = true
-                            voiceController.enqueueSpeechChunk(chunk) {
-                                // Do NOT run raw-RMS bargeInMonitor during speaker playback (causes false cutoffs).
-                                // Users can tap the floating orb anytime to interrupt immediately.
-                                if (revealedAcc.isNotEmpty()) revealedAcc.append(' ')
-                                revealedAcc.append(chunk)
-                                AgentStateHolder.updateLiveReply(revealedAcc.toString())
-                            }
-                        }
-
-                        val finalAnswer = aiClient.answerQuestionStreaming(
-                            provider = provider,
-                            assistantName = settings.displayAssistantName,
-                            question = promptText,
-                            screenshotBase64 = shotB64,
-                            memoryContext = memoryContext,
-                            recentConversation = recentHistory,
-                            onRawResponse = { attempt, raw, latencyMs, usedShot ->
-                                runLogStore?.addEntry(
-                                    runId,
-                                    1,
-                                    LogEntryKind.MODEL_RAW,
-                                    "$attempt (${latencyMs}ms, shot=$usedShot)",
-                                    raw
-                                )
-                            },
-                            onDelta = { delta ->
-                                displayAcc.append(delta)
-                                speakBuf.append(delta)
-                                val visible = displayAcc.toString()
-                                    .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
-                                    .replace(Regex("[*_#`]"), "")
-                                    .trimStart()
-                                if (settings.ttsEnabled && !useSingleTtsCall) {
-                                    // Flush phrase quickly for local/system TTS
-                                    val flushChunk = extractSpeakableChunk(speakBuf, isFirstChunk = !firstChunkEnqueued)
-                                    if (flushChunk != null) {
-                                        val cleanChunk = flushChunk
-                                            .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
-                                            .replace(Regex("[*_#`]"), "")
-                                            .trim()
-                                        if (cleanChunk.isNotEmpty()) {
-                                            enqueueWithSync(cleanChunk)
-                                        }
-                                    }
-                                } else if (!settings.ttsEnabled && visible.isNotBlank()) {
-                                    AgentStateHolder.updateLiveReply(visible)
-                                }
-                            }
-                        )
-
-                        // For Gemini TTS, send ONE single request for the whole reply to avoid quota exhaustion & tone breaks!
-                        if (useSingleTtsCall) {
-                            if (finalAnswer.isNotBlank()) {
-                                savedFinal = true
-                                settingsStore.appendMessage(session.id, MessageRole.AGENT, finalAnswer)
-                                finishWithSummary(session.id, finalAnswer, alreadyAppended = true, stopReason = "done", runId = runId)
-                            } else {
-                                finishRunLog(runId, "empty_reply", "")
-                                AgentStateHolder.setIdle()
-                            }
-                            return@launch
-                        }
-
-                        // Flush any remaining tail words into TTS queue (System TTS mode)
-                        val remaining = speakBuf.toString()
-                            .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
-                            .replace(Regex("[*_#`]"), "")
-                            .trim()
-                        if (settings.ttsEnabled && remaining.isNotEmpty()) {
-                            enqueueWithSync(remaining)
-                        }
-
-                        if (finalAnswer.isNotBlank()) {
-                            lastFullReply = finalAnswer
-                            lastReplyCommand = command
-                            lastReplyCompleted = false
-                        }
-
-                        val afterAll: () -> Unit = {
-                            bargeInMonitor.stop()
-                            lastReplyCompleted = true
-                            finishRunLog(runId, "done", finalAnswer)
-                            if (finalAnswer.isNotBlank()) {
-                                AgentStateHolder.updateLiveReply(finalAnswer)
-                                if (!savedFinal) {
-                                    savedFinal = true
-                                    settingsStore.appendMessage(session.id, MessageRole.AGENT, finalAnswer)
-                                }
-                            }
-                            if (settingsStore.settings.value.keepListening) {
-                                onContinueListening?.invoke()
-                            } else if (AgentStateHolder.state.value.status == AgentStatus.DONE ||
-                                AgentStateHolder.state.value.status == AgentStatus.SPEAKING
-                            ) {
-                                AgentStateHolder.setIdle()
-                            }
-                        }
-
-                        if (settings.ttsEnabled) {
-                            voiceController.finishSpeechQueue(afterAll)
-                        } else {
-                            if (finalAnswer.isNotBlank()) {
-                                AgentStateHolder.updateLiveReply(finalAnswer)
-                                savedFinal = true
-                                settingsStore.appendMessage(session.id, MessageRole.AGENT, finalAnswer)
-                            }
-                            delay(550L)
-                            afterAll()
-                        }
-                    } catch (e: CancellationException) {
-                        bargeInMonitor.stop()
-                        finishRunLog(runId, "cancelled", "")
-                        AgentStateHolder.setIdle()
-                    } catch (e: Exception) {
-                        bargeInMonitor.stop()
-                        val msg = e.message?.take(80).orEmpty().ifEmpty { "Couldn't answer that right now." }
-                        runLogStore?.addEntry(runId, 1, LogEntryKind.ERROR, msg, e.stackTraceToString().take(800))
-                        finishRunLog(runId, "api_error", msg)
-                        settingsStore.appendMessage(session.id, MessageRole.ERROR, msg)
-                        AgentStateHolder.setError(msg)
+                    AgentStateHolder.setActing(1, "Taking screenshot")
+                    val service = MiDiveAccessibilityService.instance ?: run {
+                        finishRunLog(runId, "accessibility_disconnected", "")
+                        return@launch
                     }
+                    val startMs = System.currentTimeMillis()
+                    val res = service.performAction(AgentAction.TakeScreenshot(), null)
+                    runLogStore?.addEntry(
+                        runId,
+                        1,
+                        LogEntryKind.EXECUTION,
+                        "TakeScreenshot success=${res.success} (${System.currentTimeMillis() - startMs}ms)",
+                        res.detail
+                    )
+                    val reply = if (res.success) {
+                        localizedText(command, en = "Done, took a screenshot.", hi = "हो गया, स्क्रीनशॉट ले लिया।")
+                    } else {
+                        res.detail.ifBlank { "Could not take a screenshot." }
+                    }
+                    finishWithSummary(session.id, reply, stopReason = if (res.success) "screenshot_done" else "execution_failed", runId = runId)
                 }
                 return
             }
-        }
 
-        if (MiDiveAccessibilityService.instance == null) {
-            runLogStore?.setRoute(runId, "blocked_no_accessibility", "Accessibility service not connected")
-            finishRunLog(runId, "blocked_no_accessibility", "Turn on Accessibility first so I can help.")
-            AgentStateHolder.setError("Turn on Accessibility first so I can help.")
-            return
-        }
-
-        // 1. Check for direct Android system setting shortcuts (instant, zero scroll loops!)
-        val directSetting = extractDirectSetting(command)
-        if (directSetting != null) {
-            runLogStore?.setRoute(runId, "shortcut_open_setting", "target=\"$directSetting\"")
-            val session = settingsStore.ensureActiveSession(command)
-            settingsStore.appendMessage(session.id, MessageRole.USER, command)
-            AgentStateHolder.beginRun(command)
-            activeJob = scope.launch {
-                AgentStateHolder.setHeard("\"$command\"")
-                delay(420L)
-                val service = MiDiveAccessibilityService.instance ?: run {
-                    finishRunLog(runId, "accessibility_disconnected", "")
-                    return@launch
+            is LocalRouteMatch.CloseApp -> {
+                if (MiDiveAccessibilityService.instance == null) {
+                    runLogStore?.setRoute(runId, "blocked_no_accessibility", "Close app requires Accessibility")
+                    finishRunLog(runId, "blocked_no_accessibility", "Turn on Accessibility first so I can close apps.")
+                    AgentStateHolder.setError("Turn on Accessibility first so I can close apps.")
+                    return
                 }
-                // Strict header-only verification so a list row in Settings main screen never falsely says "already open"!
-                val preSnap = withContext(Dispatchers.Default) {
-                    service.captureSnapshot()
-                }
-                if (preSnap != null) {
-                    runLogStore?.addEntry(runId, 1, LogEntryKind.SNAPSHOT, "Pre-setting snapshot", preSnap.debugSummary())
-                }
-                val alreadyHere = preSnap != null &&
-                    preSnap.packageName.contains("settings", ignoreCase = true) &&
-                    preSnap.nodes.any { node ->
-                        node.bounds.top < preSnap.screenHeight * 0.22 &&
-                            "${node.text} ${node.description}".contains(directSetting, ignoreCase = true)
-                    }
-                preSnap?.release()
-
-                if (alreadyHere) {
-                    val label = directSetting.replaceFirstChar { it.titlecase() }
-                    val reply = localizedText(command, en = "Looks like $label is already open.", hi = "अरे, $label पहले से खुला हुआ है।")
-                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "Already open: $directSetting")
-                    finishWithSummary(session.id, reply, stopReason = "shortcut_done", runId = runId)
-                    return@launch
-                }
-
-                AgentStateHolder.setActing(1, "Opening $directSetting")
-                val execStart = System.currentTimeMillis()
-                val res = service.performAction(AgentAction.OpenSetting(directSetting), null)
-                runLogStore?.addEntry(
-                    runId,
-                    1,
-                    LogEntryKind.EXECUTION,
-                    "OpenSetting($directSetting) success=${res.success} (${System.currentTimeMillis() - execStart}ms)",
-                    res.detail
-                )
-                if (res.success) {
-                    delay(420L)
-                    // Verify foreground actually switched into Settings
-                    val postPkg = withContext(Dispatchers.Default) {
-                        service.rootInActiveWindow?.packageName?.toString().orEmpty()
-                    }
-                    runLogStore?.addEntry(runId, 1, LogEntryKind.INFO, "Post-openSetting foreground pkg=$postPkg")
-                    if (postPkg.contains("settings", ignoreCase = true)) {
-                        val label = directSetting.replaceFirstChar { it.titlecase() }
-                        val reply = localizedText(command, en = "Done, opened $label for you.", hi = "हो गया, $label खोल दिया है।")
-                        finishWithSummary(session.id, reply, stopReason = "open_only_done", runId = runId)
+                runLogStore?.setRoute(runId, "shortcut_close_app", "target=\"${shortcut.target}\"")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    AgentStateHolder.setHeard("\"$command\"")
+                    val label = shortcut.target.ifBlank { "app" }.replaceFirstChar { it.titlecase() }
+                    AgentStateHolder.setActing(1, "Closing $label")
+                    val service = MiDiveAccessibilityService.instance ?: run {
+                        finishRunLog(runId, "accessibility_disconnected", "")
                         return@launch
                     }
-                }
-                runLogStore?.addEntry(runId, 1, LogEntryKind.INFO, "Shortcut verification fell through to agent_loop")
-                runAiLoop(command, session.id, runId)
-            }
-            return
-        }
-
-        // 2. Fast zero-token local shortcut for pure "open <app>" / "<app> kholo" commands
-        val directAppTarget = extractDirectOpenApp(command)
-        if (directAppTarget != null) {
-            runLogStore?.setRoute(runId, "shortcut_open_app", "target=\"$directAppTarget\"")
-            val session = settingsStore.ensureActiveSession(command)
-            settingsStore.appendMessage(session.id, MessageRole.USER, command)
-            AgentStateHolder.beginRun(command)
-            activeJob = scope.launch {
-                AgentStateHolder.setHeard("\"$command\"")
-                delay(420L)
-                val service = MiDiveAccessibilityService.instance ?: run {
-                    finishRunLog(runId, "accessibility_disconnected", "")
-                    return@launch
-                }
-                // Strict check: never claim "already open" while on a launcher home screen!
-                val preSnap = withContext(Dispatchers.Default) {
-                    service.captureSnapshot()
-                }
-                if (preSnap != null) {
-                    runLogStore?.addEntry(runId, 1, LogEntryKind.SNAPSHOT, "Pre-open snapshot", preSnap.debugSummary())
-                }
-                val isLauncher = preSnap != null && isLauncherPackage(preSnap.packageName)
-                val alreadyOpen = preSnap != null && !isLauncher && (
-                    preSnap.appLabel.equals(directAppTarget, ignoreCase = true) ||
-                        preSnap.packageName.substringAfterLast('.').equals(directAppTarget.replace(" ", ""), ignoreCase = true)
+                    val snap = withContext(Dispatchers.Default) { service.captureSnapshot() }
+                    if (snap != null) {
+                        runLogStore?.addEntry(runId, 1, LogEntryKind.SNAPSHOT, "Pre-close snapshot", snap.debugSummary())
+                    }
+                    val execStartMs = System.currentTimeMillis()
+                    val res = try {
+                        service.performAction(AgentAction.CloseApp(shortcut.target), snap)
+                    } finally {
+                        snap?.release()
+                    }
+                    runLogStore?.addEntry(
+                        runId,
+                        1,
+                        LogEntryKind.EXECUTION,
+                        "CloseApp(${shortcut.target}) success=${res.success} (${System.currentTimeMillis() - execStartMs}ms)",
+                        res.detail
                     )
-                preSnap?.release()
-
-                if (alreadyOpen) {
-                    val label = directAppTarget.replaceFirstChar { it.titlecase() }
-                    val reply = localizedText(command, en = "Looks like $label is already open.", hi = "अरे, $label पहले से खुला हुआ है।")
-                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "Already open: $directAppTarget")
-                    finishWithSummary(session.id, reply, stopReason = "shortcut_done", runId = runId)
-                    return@launch
-                }
-
-                AgentStateHolder.setActing(1, "Opening $directAppTarget")
-                val execStart = System.currentTimeMillis()
-                val res = service.performAction(AgentAction.OpenApp(directAppTarget), null)
-                runLogStore?.addEntry(
-                    runId,
-                    1,
-                    LogEntryKind.EXECUTION,
-                    "OpenApp($directAppTarget) success=${res.success} (${System.currentTimeMillis() - execStart}ms)",
-                    res.detail
-                )
-                if (res.success) {
-                    delay(480L)
-                    val postPkg = withContext(Dispatchers.Default) {
-                        service.rootInActiveWindow?.packageName?.toString().orEmpty()
+                    val reply = when {
+                        res.success && res.detail.startsWith("Closed", ignoreCase = true) -> {
+                            val closedName = res.detail.removePrefix("Closed").trim().ifBlank { label }
+                            localizedText(command, en = "Done, closed $closedName.", hi = "हो गया, $closedName बंद कर दिया।")
+                        }
+                        res.success && res.detail.contains("not open", ignoreCase = true) -> {
+                            localizedText(command, en = "$label doesn't seem to be open right now.", hi = "$label अभी खुला नहीं है।")
+                        }
+                        res.success && res.detail.contains("home", ignoreCase = true) -> {
+                            localizedText(command, en = "You're already on the home screen.", hi = "आप पहले से होम स्क्रीन पर हैं।")
+                        }
+                        res.success -> res.detail
+                        else -> res.detail.ifBlank { "Could not close $label." }
                     }
-                    runLogStore?.addEntry(runId, 1, LogEntryKind.INFO, "Post-openApp foreground pkg=$postPkg")
-                    if (postPkg.isNotBlank() && !isLauncherPackage(postPkg)) {
-                        val label = directAppTarget.replaceFirstChar { it.titlecase() }
-                        val reply = localizedText(command, en = "Done, opened $label for you.", hi = "हो गया, $label खोल दिया है।")
+                    finishWithSummary(session.id, reply, stopReason = if (res.success) "close_only_done" else "execution_failed", runId = runId)
+                }
+                return
+            }
+
+            is LocalRouteMatch.VisualScreenQuestion -> {
+                val settings = settingsStore.settings.value
+                val provider = settings.activeProvider
+                if (provider == null || !provider.hasKey) {
+                    runLogStore?.setRoute(runId, "blocked_no_key", "Active provider missing API key")
+                    finishRunLog(runId, "blocked_no_key", "Please add an API key in Settings.")
+                    AgentStateHolder.setError("Please add an API key in Settings.")
+                    return
+                }
+                runLogStore?.setRoute(runId, "visual_screen_qa", "visionMode=${settings.visionMode}")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    AgentStateHolder.setHeard("\"$command\"")
+                    delay(100L)
+                    AgentStateHolder.setThinking(1)
+                    runConversationalQa(
+                        command = command,
+                        sessionId = session.id,
+                        runId = runId,
+                        wantsScreen = true,
+                        interruptedReply = interruptedReply,
+                        interruptedCommand = interruptedCommand,
+                        pausedTaskHint = ""
+                    )
+                }
+                return
+            }
+
+            is LocalRouteMatch.OpenSetting -> {
+                if (MiDiveAccessibilityService.instance == null) {
+                    runLogStore?.setRoute(runId, "blocked_no_accessibility", "Open setting requires Accessibility")
+                    finishRunLog(runId, "blocked_no_accessibility", "Turn on Accessibility first so I can help.")
+                    AgentStateHolder.setError("Turn on Accessibility first so I can help.")
+                    return
+                }
+                runLogStore?.setRoute(runId, "shortcut_open_setting", "target=\"${shortcut.settingKey}\"")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    AgentStateHolder.setHeard("\"$command\"")
+                    val service = MiDiveAccessibilityService.instance ?: run {
+                        finishRunLog(runId, "accessibility_disconnected", "")
+                        return@launch
+                    }
+                    val preSnap = withContext(Dispatchers.Default) { service.captureSnapshot() }
+                    val prePkg = preSnap?.packageName.orEmpty()
+                    if (preSnap != null) {
+                        runLogStore?.addEntry(runId, 1, LogEntryKind.SNAPSHOT, "Pre-setting snapshot", preSnap.debugSummary())
+                    }
+                    val alreadyHere = preSnap != null &&
+                        shortcut.settingKey != "settings" &&
+                        preSnap.packageName.contains("settings", ignoreCase = true) &&
+                        preSnap.nodes.any { node ->
+                            node.bounds.top < preSnap.screenHeight * 0.22 &&
+                                "${node.text} ${node.description}".contains(shortcut.settingKey, ignoreCase = true)
+                        }
+                    preSnap?.release()
+
+                    if (alreadyHere) {
+                        val label = shortcut.settingKey.replaceFirstChar { it.titlecase() }
+                        val reply = localizedText(command, en = "Looks like $label is already open.", hi = "अरे, $label पहले से खुला हुआ है।")
+                        finishWithSummary(session.id, reply, stopReason = "shortcut_done", runId = runId)
+                        return@launch
+                    }
+
+                    AgentStateHolder.setActing(1, "Opening ${shortcut.settingKey}")
+                    val res = service.performAction(AgentAction.OpenSetting(shortcut.settingKey), null)
+                    val settledMs = if (res.success) {
+                        service.awaitUiSettle(minWaitMs = 400L, quietMs = 260L, maxWaitMs = 3_000L, waitToLeavePackage = prePkg.ifBlank { null }, minNodesWhenLeaving = 2)
+                    } else 0L
+                    val postPkg = withContext(Dispatchers.Default) { service.rootInActiveWindow?.packageName?.toString().orEmpty() }
+                    runLogStore?.addEntry(
+                        runId,
+                        1,
+                        LogEntryKind.EXECUTION,
+                        "OpenSetting(${shortcut.settingKey}) success=${res.success} settled=${settledMs}ms postPkg=$postPkg",
+                        res.detail
+                    )
+                    if (res.success && postPkg.contains("settings", ignoreCase = true)) {
+                        val label = shortcut.settingKey.replaceFirstChar { it.titlecase() }
+                        val reply = localizedText(command, en = "Done, opened $label.", hi = "हो गया, $label खोल दिया।")
                         finishWithSummary(session.id, reply, stopReason = "open_only_done", runId = runId)
                         return@launch
                     }
+                    startNewTaskLoop(command, session.id, runId)
                 }
-                runLogStore?.addEntry(runId, 1, LogEntryKind.INFO, "Open-app shortcut fell through to agent_loop")
-                runAiLoop(command, session.id, runId)
+                return
             }
-            return
+
+            is LocalRouteMatch.OpenApp -> {
+                if (MiDiveAccessibilityService.instance == null) {
+                    runLogStore?.setRoute(runId, "blocked_no_accessibility", "Open app requires Accessibility")
+                    finishRunLog(runId, "blocked_no_accessibility", "Turn on Accessibility first so I can help.")
+                    AgentStateHolder.setError("Turn on Accessibility first so I can help.")
+                    return
+                }
+                runLogStore?.setRoute(runId, "shortcut_open_app", "target=\"${shortcut.target}\"")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    AgentStateHolder.setHeard("\"$command\"")
+                    val service = MiDiveAccessibilityService.instance ?: run {
+                        finishRunLog(runId, "accessibility_disconnected", "")
+                        return@launch
+                    }
+                    val preSnap = withContext(Dispatchers.Default) { service.captureSnapshot() }
+                    val prePkg = preSnap?.packageName.orEmpty()
+                    if (preSnap != null) {
+                        runLogStore?.addEntry(runId, 1, LogEntryKind.SNAPSHOT, "Pre-open snapshot", preSnap.debugSummary())
+                    }
+                    val isLauncher = preSnap != null && isLauncherPackage(preSnap.packageName)
+                    val alreadyOpen = preSnap != null && !isLauncher && (
+                        preSnap.appLabel.equals(shortcut.target, ignoreCase = true) ||
+                            preSnap.packageName.substringAfterLast('.').equals(shortcut.target.replace(" ", ""), ignoreCase = true)
+                        )
+                    preSnap?.release()
+
+                    if (alreadyOpen) {
+                        val label = shortcut.target.replaceFirstChar { it.titlecase() }
+                        val reply = localizedText(command, en = "Looks like $label is already open.", hi = "अरे, $label पहले से खुला हुआ है।")
+                        finishWithSummary(session.id, reply, stopReason = "shortcut_done", runId = runId)
+                        return@launch
+                    }
+
+                    AgentStateHolder.setActing(1, "Opening ${shortcut.target}")
+                    val res = service.performAction(AgentAction.OpenApp(shortcut.target), null)
+                    val settledMs = if (res.success) {
+                        service.awaitUiSettle(
+                            minWaitMs = 500L,
+                            quietMs = 280L,
+                            maxWaitMs = 4_000L,
+                            waitToLeavePackage = prePkg.ifBlank { null },
+                            minNodesWhenLeaving = 3
+                        )
+                    } else 0L
+                    val postPkg = withContext(Dispatchers.Default) { service.rootInActiveWindow?.packageName?.toString().orEmpty() }
+                    runLogStore?.addEntry(
+                        runId,
+                        1,
+                        LogEntryKind.EXECUTION,
+                        "OpenApp(${shortcut.target}) success=${res.success} settled=${settledMs}ms postPkg=$postPkg",
+                        res.detail
+                    )
+                    if (res.success && postPkg.isNotBlank() && !isLauncherPackage(postPkg)) {
+                        val label = shortcut.target.replaceFirstChar { it.titlecase() }
+                        val reply = localizedText(command, en = "Done, opened $label.", hi = "हो गया, $label खोल दिया।")
+                        finishWithSummary(session.id, reply, stopReason = "open_only_done", runId = runId)
+                        return@launch
+                    }
+                    startNewTaskLoop(command, session.id, runId)
+                }
+                return
+            }
+
+            null -> Unit
         }
 
+        // Everything not matching an unambiguous shortcut goes through the structured model router!
         val settings = settingsStore.settings.value
         val provider = settings.activeProvider
         if (provider == null || !provider.hasKey) {
@@ -606,70 +580,366 @@ class AgentOrchestrator(
             return
         }
 
-        runLogStore?.setRoute(runId, "agent_loop", "Passed shortcuts and conversational filter")
         val session = settingsStore.ensureActiveSession(command)
         settingsStore.appendMessage(session.id, MessageRole.USER, command)
         AgentStateHolder.beginRun(command)
 
+        // Multi-step phone requests jump straight into the agent loop without wasting a router round-trip.
+        if (CommandRouter.hasMultiStepIntent(command) && MiDiveAccessibilityService.instance != null) {
+            runLogStore?.setRoute(runId, "agent_loop", "Direct multi-step action intent detected")
+            activeJob = scope.launch {
+                AgentStateHolder.setHeard("\"$command\"")
+                startNewTaskLoop(command, session.id, runId)
+            }
+            return
+        }
+
         activeJob = scope.launch {
             AgentStateHolder.setHeard("\"$command\"")
-            delay(500L)
-            runAiLoop(command, session.id, runId)
+            AgentStateHolder.setThinking(0)
+            try {
+                val recentHistory = settingsStore.recentConversationTurns(session.id, limit = 6)
+                val decision = aiClient.routeUtterance(
+                    provider = provider,
+                    assistantName = settings.displayAssistantName,
+                    utterance = command,
+                    memoryContext = settingsStore.memoryContextBlock(),
+                    recentConversation = recentHistory,
+                    onRawResponse = { attempt, raw, latencyMs, usedShot ->
+                        runLogStore?.addEntry(runId, 0, LogEntryKind.MODEL_RAW, "$attempt (${latencyMs}ms, shot=$usedShot)", raw)
+                    }
+                )
+                runLogStore?.setRoute(runId, "model_route:${decision.route.name.lowercase()}", decision.reason)
+
+                when (decision.route) {
+                    ModelRouteKind.ACT -> {
+                        if (MiDiveAccessibilityService.instance == null) {
+                            finishWithSummary(
+                                session.id,
+                                localizedText(
+                                    command,
+                                    en = "Turn on Accessibility in Permissions first so I can control your phone.",
+                                    hi = "फ़ोन कंट्रोल करने के लिए पहले Permissions में Accessibility चालू करें।"
+                                ),
+                                stopReason = "blocked_no_accessibility",
+                                runId = runId
+                            )
+                        } else {
+                            startNewTaskLoop(command, session.id, runId)
+                        }
+                    }
+
+                    ModelRouteKind.ASK_USER -> {
+                        val prompt = decision.reply.ifBlank {
+                            localizedText(command, en = "Could you tell me a bit more about what you want?", hi = "थोड़ा और बताइए, क्या करना है?")
+                        }
+                        finishWithSummary(session.id, prompt, stopReason = "needs_user_input", runId = runId)
+                    }
+
+                    ModelRouteKind.ANSWER -> {
+                        if (decision.reply.isNotBlank()) {
+                            finishWithSummary(session.id, decision.reply, stopReason = "done", runId = runId)
+                        } else {
+                            runConversationalQa(
+                                command = command,
+                                sessionId = session.id,
+                                runId = runId,
+                                wantsScreen = settings.visionMode == VisionMode.ALWAYS && !AgentStateHolder.state.value.isAppInForeground,
+                                interruptedReply = interruptedReply,
+                                interruptedCommand = interruptedCommand,
+                                pausedTaskHint = ""
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                finishRunLog(runId, "cancelled", "")
+                AgentStateHolder.setIdle()
+            } catch (e: Exception) {
+                val msg = e.message?.take(80).orEmpty().ifEmpty { "Couldn't process that right now." }
+                runLogStore?.addEntry(runId, 0, LogEntryKind.ERROR, msg, e.stackTraceToString().take(800))
+                finishRunLog(runId, "api_error", msg)
+                settingsStore.appendMessage(session.id, MessageRole.ERROR, msg)
+                AgentStateHolder.setError(msg)
+            }
         }
     }
 
-    private suspend fun runAiLoop(command: String, sessionId: String, runId: String? = null) {
+    private suspend fun startNewTaskLoop(command: String, sessionId: String, runId: String?) {
+        val budget = settingsStore.settings.value.maxStepBudget.coerceIn(10, 60)
+        val task = taskStore?.startTask(sessionId, command, budget)
+        runAiLoop(command, sessionId, runId, task, startFromStep = 1)
+    }
+
+    private suspend fun runConversationalQa(
+        command: String,
+        sessionId: String,
+        runId: String?,
+        wantsScreen: Boolean,
+        interruptedReply: String,
+        interruptedCommand: String,
+        pausedTaskHint: String
+    ) {
+        val settings = settingsStore.settings.value
+        val provider = settings.activeProvider ?: run {
+            finishRunLog(runId, "blocked_no_key", "Please add an API key in Settings.")
+            AgentStateHolder.setError("Please add an API key in Settings.")
+            return
+        }
+        val recentHistory = settingsStore.recentConversationTurns(sessionId, limit = 6)
+        val memoryContext = settingsStore.memoryContextBlock()
+        try {
+            val svc = MiDiveAccessibilityService.instance
+            val checkScreen = wantsScreen ||
+                (settings.visionMode == VisionMode.ALWAYS && !AgentStateHolder.state.value.isAppInForeground)
+
+            if (wantsScreen && svc == null) {
+                val errReply = localizedText(
+                    command,
+                    en = "Turn on Accessibility in Permissions so I can see your screen.",
+                    hi = "आपकी स्क्रीन देखने के लिए कृपया Permissions में Accessibility चालू करें।"
+                )
+                finishWithSummary(sessionId, errReply, stopReason = "blocked_no_accessibility", runId = runId)
+                return
+            }
+
+            var screenTextSummary = ""
+            val shotData = if (checkScreen && svc != null) {
+                val snap = withContext(Dispatchers.Default) { svc.captureSnapshot() }
+                val safe = snap == null || isSafeForScreenshot(snap)
+                if (snap != null) {
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.SNAPSHOT, "QA screen snapshot (safeForShot=$safe)", snap.debugSummary())
+                    val appName = snap.appLabel.ifBlank { snap.packageName }
+                    val visibleItems = snap.nodes.asSequence()
+                        .mapNotNull { n -> (n.text.ifBlank { n.description.ifBlank { n.hintText } }).trim().takeIf { it.isNotEmpty() } }
+                        .distinct()
+                        .take(40)
+                        .joinToString(" | ")
+                    screenTextSummary = "Current app: $appName. Visible text on screen: $visibleItems"
+                }
+                snap?.release()
+                if (safe && settings.visionMode != VisionMode.OFF) {
+                    captureCleanScreenshotData(svc).also { shot ->
+                        if (shot != null) {
+                            runLogStore?.addEntry(runId, 1, LogEntryKind.INFO, "Screenshot ${shot.originalWidth}x${shot.originalHeight} -> ${shot.scaledWidth}x${shot.scaledHeight} (${shot.byteCount}B)")
+                        }
+                    }
+                } else null
+            } else null
+
+            val basePrompt = when {
+                checkScreen && shotData != null && screenTextSummary.isNotBlank() ->
+                    "A live screenshot of the user's Android screen is attached. ($screenTextSummary). Answer directly using the screenshot: $command"
+                checkScreen && shotData != null ->
+                    "A live screenshot of the user's Android screen is attached. Answer directly using the screenshot: $command"
+                checkScreen && screenTextSummary.isNotBlank() ->
+                    "The user's current Android screen content is: $screenTextSummary. Answer directly based on this screen: $command"
+                else -> command
+            }
+            val promptText = if (interruptedReply.isNotBlank()) {
+                "NOTE: Previous response to \"$interruptedCommand\" was interrupted: \"$interruptedReply\". Now user says: \"$basePrompt\"."
+            } else basePrompt
+
+            val useSingleTtsCall = settings.ttsEnabled && settings.voiceEngine == VoiceEngine.GEMINI_TTS
+            val displayAcc = StringBuilder()
+            val speakBuf = StringBuilder()
+            val revealedAcc = StringBuilder()
+            var firstChunkEnqueued = false
+            var savedFinal = false
+
+            val enqueueWithSync: (String) -> Unit = { chunk ->
+                firstChunkEnqueued = true
+                voiceController.enqueueSpeechChunk(chunk) {
+                    if (revealedAcc.isNotEmpty()) revealedAcc.append(' ')
+                    revealedAcc.append(chunk)
+                    AgentStateHolder.updateLiveReply(revealedAcc.toString())
+                }
+            }
+
+            val rawFinalAnswer = aiClient.answerQuestionStreaming(
+                provider = provider,
+                assistantName = settings.displayAssistantName,
+                question = promptText,
+                screenshotBase64 = shotData?.base64,
+                memoryContext = memoryContext,
+                recentConversation = recentHistory,
+                onRawResponse = { attempt, raw, latencyMs, usedShot ->
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.MODEL_RAW, "$attempt (${latencyMs}ms, shot=$usedShot)", raw)
+                },
+                onDelta = { delta ->
+                    displayAcc.append(delta)
+                    speakBuf.append(delta)
+                    val visible = displayAcc.toString()
+                        .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("[*_#`]"), "")
+                        .trimStart()
+                    if (settings.ttsEnabled && !useSingleTtsCall) {
+                        val flushChunk = extractSpeakableChunk(speakBuf, isFirstChunk = !firstChunkEnqueued)
+                        if (flushChunk != null) {
+                            val cleanChunk = flushChunk
+                                .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+                                .replace(Regex("[*_#`]"), "")
+                                .trim()
+                            if (cleanChunk.isNotEmpty()) {
+                                enqueueWithSync(cleanChunk)
+                            }
+                        }
+                    } else if (!settings.ttsEnabled && visible.isNotBlank()) {
+                        AgentStateHolder.updateLiveReply(visible)
+                    }
+                }
+            )
+
+            val taskSuffix = if (pausedTaskHint.isNotBlank()) {
+                localizedText(
+                    command,
+                    en = " Your task is paused — say continue whenever you want to resume.",
+                    hi = " आपका काम अभी रुका हुआ है — जारी रखने के लिए आगे बढ़ो बोलें।"
+                )
+            } else ""
+            val finalAnswer = (rawFinalAnswer + taskSuffix).trim()
+
+            if (useSingleTtsCall) {
+                if (finalAnswer.isNotBlank()) {
+                    savedFinal = true
+                    settingsStore.appendMessage(sessionId, MessageRole.AGENT, finalAnswer)
+                    finishWithSummary(sessionId, finalAnswer, alreadyAppended = true, stopReason = "done", runId = runId)
+                } else {
+                    finishRunLog(runId, "empty_reply", "")
+                    AgentStateHolder.setIdle()
+                }
+                return
+            }
+
+            val remaining = (speakBuf.toString()
+                .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("[*_#`]"), "")
+                .trim() + if (taskSuffix.isNotBlank()) taskSuffix else "").trim()
+            if (settings.ttsEnabled && remaining.isNotEmpty()) {
+                enqueueWithSync(remaining)
+            }
+
+            if (finalAnswer.isNotBlank()) {
+                lastFullReply = finalAnswer
+                lastReplyCommand = command
+                lastReplyCompleted = false
+            }
+
+            val afterAll: () -> Unit = {
+                bargeInMonitor.stop()
+                lastReplyCompleted = true
+                finishRunLog(runId, if (pausedTaskHint.isNotBlank()) "side_question_done" else "done", finalAnswer)
+                if (finalAnswer.isNotBlank()) {
+                    AgentStateHolder.updateLiveReply(finalAnswer)
+                    if (!savedFinal) {
+                        savedFinal = true
+                        settingsStore.appendMessage(sessionId, MessageRole.AGENT, finalAnswer)
+                    }
+                }
+                if (settingsStore.settings.value.keepListening) {
+                    onContinueListening?.invoke()
+                } else if (AgentStateHolder.state.value.status == AgentStatus.DONE ||
+                    AgentStateHolder.state.value.status == AgentStatus.SPEAKING
+                ) {
+                    AgentStateHolder.setIdle()
+                }
+            }
+
+            if (settings.ttsEnabled) {
+                voiceController.finishSpeechQueue(afterAll)
+            } else {
+                if (finalAnswer.isNotBlank()) {
+                    AgentStateHolder.updateLiveReply(finalAnswer)
+                    savedFinal = true
+                    settingsStore.appendMessage(sessionId, MessageRole.AGENT, finalAnswer)
+                }
+                delay(550L)
+                afterAll()
+            }
+        } catch (_: CancellationException) {
+            bargeInMonitor.stop()
+            finishRunLog(runId, "cancelled", "")
+            AgentStateHolder.setIdle()
+        } catch (e: Exception) {
+            bargeInMonitor.stop()
+            val msg = e.message?.take(80).orEmpty().ifEmpty { "Couldn't answer that right now." }
+            runLogStore?.addEntry(runId, 1, LogEntryKind.ERROR, msg, e.stackTraceToString().take(800))
+            finishRunLog(runId, "api_error", msg)
+            settingsStore.appendMessage(sessionId, MessageRole.ERROR, msg)
+            AgentStateHolder.setError(msg)
+        }
+    }
+
+    private suspend fun runAiLoop(
+        command: String,
+        sessionId: String,
+        runId: String?,
+        initialTask: AgentTask?,
+        startFromStep: Int = 1
+    ) {
         val history = mutableListOf<HistoryStep>()
-        val recentSignatures = mutableListOf<String>()
-        val recentSemanticTargets = mutableListOf<String>()
+        val bannedTargets = LinkedHashSet<String>()
+        val attemptCounts = HashMap<String, Int>()
+        val recentSemTargets = mutableListOf<String>()
         var lastScreenHash = 0
-        var consecutiveScrolls = 0
+        var noNewContentScrolls = 0
+        var totalConsecutiveScrolls = 0
+        var prematureDoneBlocks = 0
         var repeatWarning = ""
-        val openOnlyGoal = isOpenOnlyGoal(command)
-        val hindiGoal = isHindiText(command)
+        var currentTask = initialTask
+        val openOnlyGoal = CommandRouter.isOpenOnlyGoal(command)
+        val hindiGoal = CommandRouter.isHindiText(command)
+        val stepBudget = (currentTask?.stepBudget ?: settingsStore.settings.value.maxStepBudget).coerceIn(10, 60)
 
         try {
             startBargeInIfEnabled(runId = runId)
-            delay(100L)
+            delay(80L)
 
-            for (step in 1..MAX_AGENT_STEPS) {
+            for (step in startFromStep.coerceAtLeast(1)..stepBudget) {
                 val service = MiDiveAccessibilityService.instance
                     ?: throw IllegalStateException("Accessibility disconnected")
 
                 AgentStateHolder.setThinking(step)
-                val snapshot = withContext(Dispatchers.Default) {
-                    service.captureSnapshot()
-                } ?: throw IllegalStateException("Could not read screen")
 
-                val screenHash = snapshot.compactJson.hashCode()
-                val unchanged = step > 1 && screenHash == lastScreenHash
+                // Wait briefly if window is mid-transition / blank splash before taking snapshot.
+                var snapshot = withContext(Dispatchers.Default) { service.captureSnapshot() }
+                if (snapshot == null || snapshot.nodes.isEmpty()) {
+                    runLogStore?.addEntry(runId, step, LogEntryKind.INFO, "Empty/splash snapshot, waiting for UI to settle")
+                    service.awaitUiSettle(minWaitMs = 450L, quietMs = 280L, maxWaitMs = 2_400L)
+                    snapshot?.release()
+                    snapshot = withContext(Dispatchers.Default) { service.captureSnapshot() }
+                }
+                val activeSnap = snapshot ?: throw IllegalStateException("Could not read screen")
+
+                val screenHash = activeSnap.compactJson.hashCode()
+                val unchanged = step > startFromStep && screenHash == lastScreenHash
                 lastScreenHash = screenHash
                 runLogStore?.addEntry(
                     runId,
                     step,
                     LogEntryKind.SNAPSHOT,
-                    "pkg=${snapshot.packageName} nodes=${snapshot.nodes.size}" + (if (unchanged) " [unchanged]" else ""),
-                    snapshot.debugSummary(unchanged)
+                    "pkg=${activeSnap.packageName} nodes=${activeSnap.nodes.size}" + (if (unchanged) " [unchanged]" else ""),
+                    activeSnap.debugSummary(unchanged)
                 )
 
                 val activeSettings = settingsStore.settings.value
                 val activeProvider = activeSettings.activeProvider
                     ?: run {
-                        snapshot.release()
+                        activeSnap.release()
                         throw IllegalStateException("No provider selected")
                     }
 
-                val currentAppDesc = if (snapshot.appLabel.isNotBlank()) {
-                    "${snapshot.appLabel} (${snapshot.packageName})"
+                val currentAppDesc = if (activeSnap.appLabel.isNotBlank()) {
+                    "${activeSnap.appLabel} (${activeSnap.packageName})"
                 } else {
-                    snapshot.packageName
+                    activeSnap.packageName
                 }
 
                 val wantShot = shouldCaptureScreenshot(
                     mode = activeSettings.visionMode,
-                    snapshot = snapshot,
+                    snapshot = activeSnap,
                     unchanged = unchanged,
-                    consecutiveScrolls = consecutiveScrolls
+                    consecutiveScrolls = noNewContentScrolls
                 )
                 val shotData = if (wantShot) {
                     captureCleanScreenshotData(service).also { shot ->
@@ -685,22 +955,27 @@ class AgentOrchestrator(
                         }
                     }
                 } else null
-                val screenshotB64 = shotData?.base64
 
-                val action = try {
-                    aiClient.nextAction(
+                val stepReply = try {
+                    aiClient.nextActionWithTask(
                         provider = activeProvider,
                         assistantName = activeSettings.displayAssistantName,
                         command = command,
                         currentApp = currentAppDesc,
-                        screenJson = snapshot.compactJson,
+                        screenJson = activeSnap.compactJson,
                         history = history,
                         stepIndex = step,
-                        maxSteps = MAX_AGENT_STEPS,
+                        maxSteps = stepBudget,
+                        taskContext = currentTask?.toPromptBlock().orEmpty(),
+                        bannedTargets = bannedTargets.toList(),
+                        screenWidth = activeSnap.screenWidth,
+                        screenHeight = activeSnap.screenHeight,
+                        screenshotWidth = shotData?.scaledWidth ?: 0,
+                        screenshotHeight = shotData?.scaledHeight ?: 0,
                         screenUnchanged = unchanged,
-                        consecutiveScrolls = consecutiveScrolls,
+                        consecutiveScrolls = noNewContentScrolls,
                         repeatWarning = repeatWarning,
-                        screenshotBase64 = screenshotB64,
+                        screenshotBase64 = shotData?.base64,
                         memoryContext = settingsStore.memoryContextBlock(),
                         recentConversation = settingsStore.recentConversationTurns(sessionId, limit = 6),
                         onRawResponse = { attempt, raw, latencyMs, usedShot ->
@@ -714,41 +989,91 @@ class AgentOrchestrator(
                         }
                     )
                 } catch (e: Throwable) {
-                    snapshot.release()
+                    activeSnap.release()
                     throw e
                 }
                 repeatWarning = ""
+
+                // Update persisted Task memory with plan/progress/facts from model.
+                if (currentTask != null) {
+                    currentTask = taskStore?.update { t ->
+                        t.withStepUpdate(
+                            newPlan = stepReply.plan,
+                            newCurrentIndex = stepReply.currentStep,
+                            completedStep = stepReply.completedStep,
+                            fact = stepReply.fact,
+                            pkg = activeSnap.packageName,
+                            stepIndex = step
+                        )
+                    } ?: currentTask
+                }
+
+                val rawAction = stepReply.action
+                val action: AgentAction = if (rawAction is AgentAction.Tap) {
+                    val (mappedX, mappedY) = CoordinateMapper.toScreenPx(
+                        x = rawAction.x,
+                        y = rawAction.y,
+                        coordSpace = rawAction.coordSpace,
+                        screenWidth = activeSnap.screenWidth,
+                        screenHeight = activeSnap.screenHeight,
+                        imageWidth = shotData?.scaledWidth ?: 0,
+                        imageHeight = shotData?.scaledHeight ?: 0
+                    )
+                    if (rawAction.coordSpace != "screen") {
+                        runLogStore?.addEntry(
+                            runId,
+                            step,
+                            LogEntryKind.INFO,
+                            "Mapped tap (${rawAction.x},${rawAction.y}) [${rawAction.coordSpace}] -> ($mappedX,$mappedY) screen px"
+                        )
+                    }
+                    rawAction.copy(x = mappedX, y = mappedY, coordSpace = "screen")
+                } else rawAction
+
                 runLogStore?.addEntry(
                     runId,
                     step,
                     LogEntryKind.PARSED_ACTION,
                     action.javaClass.simpleName,
-                    describeActionForLog(action, snapshot)
+                    describeActionForLog(action, activeSnap)
                 )
 
                 val currentSettings = settingsStore.settings.value
                 when (action) {
                     is AgentAction.Done -> {
-                        snapshot.release()
+                        if (prematureDoneBlocks < 3 && PrematureDoneDetector.isPremature(action.summary, currentTask, activeSnap.nodes.size)) {
+                            prematureDoneBlocks++
+                            runLogStore?.addEntry(
+                                runId,
+                                step,
+                                LogEntryKind.INFO,
+                                "Blocked premature done (#$prematureDoneBlocks) — waiting for UI and continuing task",
+                                action.summary
+                            )
+                            activeSnap.release()
+                            service.awaitUiSettle(minWaitMs = 900L, quietMs = 300L, maxWaitMs = 2_400L)
+                            repeatWarning = "DO NOT return done yet! The app was still loading or subgoals remain. Inspect the NEW screen and complete the next step now."
+                            continue
+                        }
+                        activeSnap.release()
+                        taskStore?.markCompleted(TaskStatus.DONE)
                         finishWithSummary(sessionId, action.summary, stopReason = "done", runId = runId)
                         return
                     }
 
                     is AgentAction.SaveMemory -> {
-                        snapshot.release()
+                        activeSnap.release()
                         settingsStore.addMemory(action.note)
-                        val reply = localizedText(
-                            command,
-                            en = "Got it, I'll remember that.",
-                            hi = "ठीक है, मैं ये याद रखूँगा।"
-                        )
+                        taskStore?.markCompleted(TaskStatus.DONE)
+                        val reply = localizedText(command, en = "Got it, I'll remember that.", hi = "ठीक है, मैं ये याद रखूँगा।")
                         finishWithSummary(sessionId, reply, stopReason = "memory_saved", runId = runId)
                         return
                     }
 
                     is AgentAction.ForgetMemory -> {
-                        snapshot.release()
+                        activeSnap.release()
                         val removed = settingsStore.forgetMemoryMatching(action.query)
+                        taskStore?.markCompleted(TaskStatus.DONE)
                         val reply = if (removed > 0) {
                             localizedText(command, en = "Done, forgot that.", hi = "ठीक है, भूल गया।")
                         } else {
@@ -760,7 +1085,8 @@ class AgentOrchestrator(
 
                     is AgentAction.AskConfirm -> {
                         bargeInMonitor.stop()
-                        snapshot.release()
+                        activeSnap.release()
+                        taskStore?.pause(reasonQuestion = action.reason)
                         runLogStore?.addEntry(runId, step, LogEntryKind.CONFIRM, "Asked: ${action.reason}")
                         settingsStore.appendMessage(sessionId, MessageRole.CONFIRM, action.reason)
                         if (currentSettings.ttsEnabled) {
@@ -769,96 +1095,83 @@ class AgentOrchestrator(
                         val approved = awaitUserConfirmation(action.reason, action)
                         runLogStore?.addEntry(runId, step, LogEntryKind.CONFIRM, if (approved) "User approved" else "User declined")
                         if (!approved) {
+                            taskStore?.markCompleted(TaskStatus.CANCELLED)
                             finishWithSummary(sessionId, "Okay, cancelled.", stopReason = "user_declined_confirm", runId = runId)
                             return
                         }
-                        history.add(
-                            HistoryStep(
-                                index = step,
-                                actionSummary = "Confirmed",
-                                result = "approved",
-                                packageName = snapshot.packageName
-                            )
-                        )
-                        consecutiveScrolls = 0
+                        currentTask = taskStore?.update { it.copy(status = TaskStatus.ACTIVE, pendingQuestion = "") } ?: currentTask
+                        history.add(HistoryStep(step, "Confirmed", "approved", activeSnap.packageName))
                         startBargeInIfEnabled(runId = runId)
                         delay(150L)
                         continue
                     }
 
                     else -> {
-                        // Universal duplicate-action & toggle/cycle circuit breaker (independent of shifting node IDs!)
-                        val sig = actionSignature(action, snapshot)
-                        val semSig = semanticSignature(action, snapshot)
-                        val sameExactCount = recentSignatures.takeLast(3).count { it == sig }
-                        val sameSemanticCount = recentSemanticTargets.takeLast(4).count { it == semSig }
+                        val semSig = semanticSignature(action, activeSnap)
+                        val priorAttempts = attemptCounts[semSig] ?: 0
 
-                        // Detect A -> B -> A oscillation (e.g. toggling back_0 <-> front_1 camera switch!)
-                        val isOscillating = recentSemanticTargets.size >= 3 &&
-                            semSig == recentSemanticTargets[recentSemanticTargets.size - 2] &&
-                            recentSemanticTargets[recentSemanticTargets.size - 1] == recentSemanticTargets[recentSemanticTargets.size - 3]
-
+                        // Force a different strategy before ever quitting!
+                        val isOscillating = recentSemTargets.size >= 3 &&
+                            semSig == recentSemTargets[recentSemTargets.size - 2] &&
+                            recentSemTargets[recentSemTargets.size - 1] == recentSemTargets[recentSemTargets.size - 3]
                         val isCameraSwitchRepeat = semSig.contains("switch") &&
-                            recentSemanticTargets.any { it.contains("switch") } &&
-                            recentSemanticTargets.size >= 2 &&
-                            recentSemanticTargets.last().contains("switch") &&
-                            recentSemanticTargets[recentSemanticTargets.size - 2].contains("switch")
+                            recentSemTargets.size >= 2 &&
+                            recentSemTargets.last().contains("switch")
 
-                        if (sameExactCount >= 2 || sameSemanticCount >= 2 || isOscillating || isCameraSwitchRepeat) {
+                        if ((priorAttempts >= 2 && semSig in bannedTargets) || isCameraSwitchRepeat || (isOscillating && priorAttempts >= 2)) {
                             val stopReason = when {
                                 isCameraSwitchRepeat -> "loop_camera_switch"
                                 isOscillating -> "loop_oscillation"
                                 else -> "loop_duplicate_action"
                             }
+                            val targetName = formatActionLabel(action, activeSnap)
                             runLogStore?.addEntry(
                                 runId,
                                 step,
                                 LogEntryKind.INFO,
-                                "Circuit breaker: $stopReason",
-                                "sig=$sig semSig=$semSig exact=$sameExactCount sem=$sameSemanticCount"
+                                "Circuit breaker after retries: $stopReason",
+                                "semSig=$semSig attempts=$priorAttempts banned=${bannedTargets.size}"
                             )
-                            snapshot.release()
+                            activeSnap.release()
+                            taskStore?.pause(reasonQuestion = "Got stuck trying $targetName. What should I try instead?")
                             val stuckMsg = if (hindiGoal) {
-                                "मैं एक ही स्टेप दोहरा रहा था, इसलिए रुक गया। अब क्या करूँ?"
+                                "$targetName पर कोशिश करने के बाद भी स्क्रीन नहीं बदली, इसलिए मैं रुक गया। अब क्या करूँ?"
                             } else {
-                                "I noticed I was repeating the same step, so I stopped. What should I try next?"
+                                "I tried $targetName more than once and the screen did not respond, so I stopped. What should I try next?"
                             }
                             finishWithSummary(sessionId, stuckMsg, stopReason = stopReason, runId = runId)
                             return
                         }
-                        if (sameExactCount == 1 || sameSemanticCount == 1 ||
-                            (recentSemanticTargets.size >= 2 && semSig == recentSemanticTargets[recentSemanticTargets.size - 2])
-                        ) {
-                            repeatWarning = "STOP: You already toggled/clicked this recently. Verify the CURRENT screen state before acting — do NOT toggle back and forth! Pick a different element (like shutter/next/done)."
-                        }
-                        recentSignatures.add(sig)
-                        recentSemanticTargets.add(semSig)
 
-                        // Circuit breaker against blind scrolling loops
+                        if (priorAttempts == 1 || (action is AgentAction.ClickNode && bannedTargets.any { it.startsWith("id=${action.id} ") })) {
+                            repeatWarning = "STRATEGY SWITCH REQUIRED: You already tried ${formatActionLabel(action, activeSnap)}! Do NOT repeat it — look at the attached screenshot and use tap(x,y) with coord_space:'norm', or scroll/back/wait."
+                        }
+
                         if (action is AgentAction.Scroll) {
-                            consecutiveScrolls++
-                            if (consecutiveScrolls >= 3) {
-                                snapshot.release()
+                            totalConsecutiveScrolls++
+                            if (noNewContentScrolls >= 3 || totalConsecutiveScrolls >= 12) {
+                                activeSnap.release()
+                                taskStore?.markCompleted(TaskStatus.FAILED)
                                 val msg = if (hindiGoal) {
-                                    "यहाँ स्क्रॉल करने पर वह नहीं मिला।"
+                                    "आगे स्क्रॉल करने पर कोई नया आइटम नहीं मिला।"
                                 } else {
-                                    "I couldn't spot that on this screen."
+                                    "Scrolling stopped showing new content before I found that."
                                 }
                                 finishWithSummary(sessionId, msg, stopReason = "loop_scroll_limit", runId = runId)
                                 return
                             }
                         } else {
-                            consecutiveScrolls = 0
+                            totalConsecutiveScrolls = 0
+                            noNewContentScrolls = 0
                         }
 
                         val sensitiveReason = if (currentSettings.confirmSensitive) {
-                            detectSensitiveReason(action, snapshot)
-                        } else {
-                            null
-                        }
+                            detectSensitiveReason(action, activeSnap)
+                        } else null
 
                         if (sensitiveReason != null) {
                             bargeInMonitor.stop()
+                            taskStore?.pause(reasonQuestion = sensitiveReason)
                             runLogStore?.addEntry(runId, step, LogEntryKind.CONFIRM, "Sensitive guard: $sensitiveReason")
                             settingsStore.appendMessage(sessionId, MessageRole.CONFIRM, sensitiveReason)
                             if (currentSettings.ttsEnabled) {
@@ -867,16 +1180,19 @@ class AgentOrchestrator(
                             val approved = awaitUserConfirmation(sensitiveReason, action)
                             runLogStore?.addEntry(runId, step, LogEntryKind.CONFIRM, if (approved) "User approved" else "User declined")
                             if (!approved) {
-                                snapshot.release()
+                                activeSnap.release()
+                                taskStore?.markCompleted(TaskStatus.CANCELLED)
                                 finishWithSummary(sessionId, "Okay, cancelled.", stopReason = "user_declined_confirm", runId = runId)
                                 return
                             }
+                            currentTask = taskStore?.update { it.copy(status = TaskStatus.ACTIVE, pendingQuestion = "") } ?: currentTask
                             startBargeInIfEnabled(runId = runId)
                         }
 
                         val effectiveAction = if (action is AgentAction.Highlight) {
                             if (!currentSettings.screenGuidanceEnabled) {
-                                snapshot.release()
+                                activeSnap.release()
+                                taskStore?.markCompleted(TaskStatus.FAILED)
                                 finishWithSummary(
                                     sessionId,
                                     localizedText(command, en = "Screen guidance is turned off in Settings.", hi = "Settings में Screen guidance बंद है।"),
@@ -894,80 +1210,147 @@ class AgentOrchestrator(
                             action.copy(shape = forcedShape)
                         } else action
 
-                        val label = formatActionLabel(effectiveAction, snapshot)
+                        val label = formatActionLabel(effectiveAction, activeSnap)
                         AgentStateHolder.setActing(step, label)
+
+                        val beforePkg = activeSnap.packageName
+                        val beforeHash = screenHash
+                        val launchingFromLauncher = effectiveAction is AgentAction.ClickNode && isLauncherPackage(beforePkg)
 
                         val execStartMs = System.currentTimeMillis()
                         val result = try {
-                            service.performAction(effectiveAction, snapshot)
+                            service.performAction(effectiveAction, activeSnap)
                         } finally {
-                            snapshot.release()
+                            activeSnap.release()
                         }
+                        val execMs = System.currentTimeMillis() - execStartMs
+
+                        // Wait for actual UI settle via accessibility events instead of blind 260ms delay!
+                        val settledMs = when {
+                            effectiveAction is AgentAction.Wait -> 0L
+                            effectiveAction is AgentAction.OpenApp || launchingFromLauncher ->
+                                service.awaitUiSettle(minWaitMs = 550L, quietMs = 320L, maxWaitMs = 4_500L, waitToLeavePackage = beforePkg, minNodesWhenLeaving = 3)
+                            effectiveAction is AgentAction.OpenSetting ->
+                                service.awaitUiSettle(minWaitMs = 420L, quietMs = 260L, maxWaitMs = 3_000L, waitToLeavePackage = beforePkg, minNodesWhenLeaving = 2)
+                            effectiveAction is AgentAction.Scroll ->
+                                service.awaitUiSettle(minWaitMs = 260L, quietMs = 240L, maxWaitMs = 1_400L)
+                            effectiveAction is AgentAction.Back || effectiveAction is AgentAction.Home ->
+                                service.awaitUiSettle(minWaitMs = 260L, quietMs = 240L, maxWaitMs = 1_800L)
+                            else ->
+                                service.awaitUiSettle(minWaitMs = 220L, quietMs = 240L, maxWaitMs = 1_800L)
+                        }
+
+                        // Verify expected UI change honestly (a dispatched gesture is not proof of change!).
+                        val uiChanged: Boolean? = if (effectiveAction is AgentAction.Wait ||
+                            effectiveAction is AgentAction.TakeScreenshot ||
+                            effectiveAction is AgentAction.Highlight
+                        ) {
+                            null
+                        } else {
+                            val verifySnap = withContext(Dispatchers.Default) { service.captureSnapshot() }
+                            val changed = verifySnap != null && (
+                                verifySnap.compactJson.hashCode() != beforeHash ||
+                                    verifySnap.packageName != beforePkg
+                                )
+                            verifySnap?.release()
+                            changed
+                        }
+
+                        val methodPart = if (result.method.isNotBlank()) " method=${result.method}" else ""
+                        val chainPart = if (result.fallbackChain.isNotEmpty()) " chain=${result.fallbackChain.joinToString(">")}" else ""
+                        val verifyPart = uiChanged?.let { " uiChanged=$it" }.orEmpty()
                         runLogStore?.addEntry(
                             runId,
                             step,
                             LogEntryKind.EXECUTION,
-                            "${effectiveAction.javaClass.simpleName} success=${result.success} (${System.currentTimeMillis() - execStartMs}ms)",
-                            result.detail
+                            "${effectiveAction.javaClass.simpleName} success=${result.success}$methodPart$verifyPart (${execMs}ms, settled=${settledMs}ms)",
+                            "${result.detail}$chainPart"
                         )
 
-                        // Stop cleanly after opening, closing, or taking a screenshot when that was the full request
-                        if (action is AgentAction.OpenApp && result.success && openOnlyGoal) {
-                            finishWithSummary(sessionId, "Opened ${action.packageOrName}.", stopReason = "open_only_done", runId = runId)
+                        attemptCounts[semSig] = priorAttempts + 1
+                        recentSemTargets.add(semSig)
+
+                        if (effectiveAction is AgentAction.Scroll) {
+                            if (uiChanged == false) noNewContentScrolls++ else noNewContentScrolls = 0
+                        }
+
+                        // Record no-change/failed targets so the model switches strategy instead of repeating blindly!
+                        if ((!result.success || uiChanged == false) && effectiveAction !is AgentAction.Wait) {
+                            val targetNote = if (effectiveAction is AgentAction.ClickNode) {
+                                "id=${effectiveAction.id} $label (no screen change)"
+                            } else {
+                                "$label (no screen change)"
+                            }
+                            if (bannedTargets.size >= 6) bannedTargets.remove(bannedTargets.first())
+                            bannedTargets.add(targetNote)
+                            repeatWarning = "LAST ACTION '$label' DID NOT CHANGE THE SCREEN ($verifyPart). Do NOT repeat it — try tap(x,y) using the attached screenshot (coord_space:'norm'), scroll, back, or wait!"
+                        } else if (uiChanged == true && currentTask != null) {
+                            // Clear stale bans once we navigate to a fresh screen.
+                            val nowPkg = runCatching { service.rootInActiveWindow?.packageName?.toString().orEmpty() }.getOrDefault("")
+                            if (nowPkg.isNotBlank() && nowPkg != beforePkg) {
+                                bannedTargets.clear()
+                                repeatWarning = ""
+                            }
+                        }
+
+                        // Immediate clean stop only when that single action WAS the full goal
+                        if (effectiveAction is AgentAction.OpenApp && result.success && openOnlyGoal) {
+                            taskStore?.markCompleted(TaskStatus.DONE)
+                            finishWithSummary(sessionId, "Opened ${effectiveAction.packageOrName}.", stopReason = "open_only_done", runId = runId)
                             return
                         }
-                        if (action is AgentAction.OpenSetting && result.success && openOnlyGoal) {
+                        if (effectiveAction is AgentAction.OpenSetting && result.success && openOnlyGoal) {
+                            taskStore?.markCompleted(TaskStatus.DONE)
                             finishWithSummary(sessionId, result.detail, stopReason = "open_only_done", runId = runId)
                             return
                         }
-                        if (action is AgentAction.Highlight && result.success) {
-                            val hlLabel = action.label.ifBlank { "right there" }
-                            val reply = localizedText(
-                                command,
-                                en = "Highlighted it for you — $hlLabel.",
-                                hi = "मैंने उसे हाईलाइट कर दिया है — $hlLabel।"
-                            )
+                        if (effectiveAction is AgentAction.Highlight && result.success) {
+                            taskStore?.markCompleted(TaskStatus.DONE)
+                            val hlLabel = effectiveAction.label.ifBlank { "right there" }
+                            val reply = localizedText(command, en = "Highlighted it for you — $hlLabel.", hi = "मैंने उसे हाईलाइट कर दिया है — $hlLabel।")
                             finishWithSummary(sessionId, reply, stopReason = "highlight_done", runId = runId)
                             return
                         }
-                        if (action is AgentAction.TakeScreenshot && result.success) {
+                        if (effectiveAction is AgentAction.TakeScreenshot && result.success) {
+                            taskStore?.markCompleted(TaskStatus.DONE)
                             val reply = localizedText(command, en = "Done, took a screenshot.", hi = "हो गया, स्क्रीनशॉट ले लिया।")
                             finishWithSummary(sessionId, reply, stopReason = "screenshot_done", runId = runId)
                             return
                         }
-                        if (action is AgentAction.CloseApp && result.success && isCloseOnlyGoal(command)) {
-                            val closedName = result.detail.removePrefix("Closed").trim().ifBlank { action.packageOrName.ifBlank { "app" } }
+                        if (effectiveAction is AgentAction.CloseApp && result.success && CommandRouter.isCloseOnlyGoal(command)) {
+                            taskStore?.markCompleted(TaskStatus.DONE)
+                            val closedName = result.detail.removePrefix("Closed").trim().ifBlank { effectiveAction.packageOrName.ifBlank { "app" } }
                             val reply = if (result.detail.startsWith("Closed", ignoreCase = true)) {
                                 localizedText(command, en = "Done, closed $closedName.", hi = "हो गया, $closedName बंद कर दिया।")
-                            } else {
-                                result.detail
-                            }
+                            } else result.detail
                             finishWithSummary(sessionId, reply, stopReason = "close_only_done", runId = runId)
                             return
                         }
 
-                        val historyEntry = HistoryStep(
-                            index = step,
-                            actionSummary = label,
-                            result = result.detail,
-                            packageName = snapshot.packageName
-                        )
+                        val verifiedDetail = if (uiChanged == false) "${result.detail} [screen unchanged]" else result.detail
+                        val historyEntry = HistoryStep(step, label, verifiedDetail, beforePkg)
                         history.add(historyEntry)
                         AgentStateHolder.appendStep(historyEntry)
-                        settingsStore.appendMessage(sessionId, MessageRole.ACTION, result.detail)
+                        settingsStore.appendMessage(sessionId, MessageRole.ACTION, verifiedDetail)
 
-                        val waitMs = when (action) {
-                            is AgentAction.OpenApp, is AgentAction.OpenSetting -> 700L
-                            is AgentAction.Scroll -> 380L
-                            is AgentAction.Back, is AgentAction.Home -> 320L
-                            else -> 260L
+                        if (currentTask != null && result.success && uiChanged == true && effectiveAction !is AgentAction.Wait) {
+                            currentTask = taskStore?.update {
+                                it.withStepUpdate(completedStep = label, pkg = beforePkg, stepIndex = step)
+                            } ?: currentTask
                         }
-                        delay(waitMs)
                     }
                 }
             }
 
-            finishWithSummary(sessionId, "I stopped after $MAX_AGENT_STEPS steps.", stopReason = "max_steps_reached", runId = runId)
+            // Reached step budget: pause and ask instead of silently throwing away task progress!
+            val progressDesc = currentTask?.currentSubgoal?.takeIf { it.isNotBlank() }?.let { " at \"$it\"" }.orEmpty()
+            val q = if (hindiGoal) {
+                "मैंने $stepBudget स्टेप्स पूरे किए$progressDesc। क्या मैं आगे जारी रखूँ?"
+            } else {
+                "I reached $stepBudget steps$progressDesc. Want me to keep going?"
+            }
+            taskStore?.pause(reasonQuestion = q)
+            finishWithSummary(sessionId, q, stopReason = "budget_checkpoint", runId = runId)
         } catch (_: CancellationException) {
             finishRunLog(runId, "cancelled", "")
             AgentStateHolder.setIdle()
@@ -978,6 +1361,7 @@ class AgentOrchestrator(
                 msg.contains("Could not read screen", ignoreCase = true) -> "snapshot_failed"
                 else -> "exception"
             }
+            taskStore?.pause(reasonQuestion = msg)
             runLogStore?.addEntry(runId, AgentStateHolder.state.value.stepCount, LogEntryKind.ERROR, msg, e.stackTraceToString().take(800))
             finishRunLog(runId, stopReason, msg)
             settingsStore.appendMessage(sessionId, MessageRole.ERROR, msg)
@@ -994,17 +1378,18 @@ class AgentOrchestrator(
     private fun startBargeInIfEnabled(duringPlayback: Boolean = false, runId: String? = activeRunId) {
         if (!settingsStore.settings.value.voiceBargeIn || !hasMicrophoneCheck()) return
         bargeInMonitor.stop()
-        bargeInMonitor.start(duringPlayback = duringPlayback) {
+        bargeInMonitor.start(duringPlayback = duringPlayback) { peakRms ->
             scope.launch {
                 val st = AgentStateHolder.state.value
                 runLogStore?.addEntry(
                     runId,
                     st.stepCount,
                     LogEntryKind.BARGE_IN,
-                    "Voice activity triggered stop during ${st.status}"
+                    String.format(Locale.US, "Voice activity triggered pause during %s (peakRms=%.3f)", st.status, peakRms)
                 )
-                stop(reason = "barge_in_interrupt")
-                // Brief release pause so BargeInMonitor frees AudioRecord cleanly before SpeechRecognizer starts
+                // Pause the task instead of deleting it so stray noise never destroys multi-step progress.
+                taskStore?.pause()
+                stop(reason = "barge_in_interrupt", cancelTask = false)
                 delay(180L)
                 onVoiceInterrupt?.invoke()
             }
@@ -1064,9 +1449,6 @@ class AgentOrchestrator(
         }
 
         if (currentSettings.ttsEnabled) {
-            // Sync text reveal with actual audio playback start so voice and text start together!
-            // NOTE: Do NOT run BargeInMonitor during playback — phone speaker output false-triggers it
-            // and cuts replies off right at the start! Tap the orb anytime to interrupt cleanly.
             val fallbackJob = scope.launch {
                 delay(4_000L)
                 revealTextNow()
@@ -1091,6 +1473,27 @@ class AgentOrchestrator(
         }
     }
 
+    private fun startRunLog(command: String, inputSource: String): String? {
+        val s = settingsStore.settings.value
+        val p = s.activeProvider
+        val id = runLogStore?.startRun(
+            transcript = command,
+            inputSource = inputSource,
+            providerName = p?.name.orEmpty(),
+            model = p?.activeModel.orEmpty(),
+            visionMode = s.visionMode.name,
+            speechEngine = s.speechEngine.name
+        )
+        activeRunId = id
+        return id
+    }
+
+    private fun finishRunLog(runId: String?, stopReason: String, finalReply: String) {
+        if (runId == null) return
+        runLogStore?.finishRun(runId, stopReason = stopReason, finalReply = finalReply)
+        if (activeRunId == runId) activeRunId = null
+    }
+
     private suspend fun captureCleanScreenshotData(service: MiDiveAccessibilityService): MiDiveAccessibilityService.ScreenshotData? {
         AgentStateHolder.setCapturingScreen(true)
         delay(65L)
@@ -1098,43 +1501,6 @@ class AgentOrchestrator(
             service.captureScreenshot()
         } finally {
             AgentStateHolder.setCapturingScreen(false)
-        }
-    }
-
-    private fun finishRunLog(runId: String?, stopReason: String, finalReply: String) {
-        if (runId == null) return
-        runLogStore?.finishRun(runId, stopReason = stopReason, finalReply = finalReply)
-        if (activeRunId == runId) {
-            activeRunId = null
-        }
-    }
-
-    private fun describeActionForLog(action: AgentAction, snapshot: ScreenSnapshot): String {
-        val thoughtPart = if (action.thought.isNotBlank()) " thought=\"${action.thought}\"" else ""
-        return when (action) {
-            is AgentAction.ClickNode -> {
-                val item = snapshot.itemForId(action.id)
-                val target = if (item?.isPassword == true) SecretMasker.PASSWORD_MASK else item?.displayLabel().orEmpty()
-                "click_node id=${action.id} target=\"$target\" xy=(${item?.centerX ?: -1},${item?.centerY ?: -1}) res=\"${item?.viewId.orEmpty()}\"$thoughtPart"
-            }
-            is AgentAction.Tap -> "tap x=${action.x} y=${action.y}$thoughtPart"
-            is AgentAction.TypeText -> {
-                val item = snapshot.itemForId(action.id)
-                val masked = SecretMasker.maskActionText(action.text, isPassword = item?.isPassword == true)
-                "type_text id=${action.id} text=\"$masked\" isPassword=${item?.isPassword == true}$thoughtPart"
-            }
-            is AgentAction.Scroll -> "scroll dir=${action.direction.name}$thoughtPart"
-            is AgentAction.Back -> "back$thoughtPart"
-            is AgentAction.Home -> "home$thoughtPart"
-            is AgentAction.OpenApp -> "open_app target=\"${action.packageOrName}\"$thoughtPart"
-            is AgentAction.CloseApp -> "close_app target=\"${action.packageOrName}\"$thoughtPart"
-            is AgentAction.TakeScreenshot -> "take_screenshot$thoughtPart"
-            is AgentAction.OpenSetting -> "open_setting setting=\"${action.settingName}\"$thoughtPart"
-            is AgentAction.SaveMemory -> "save_memory note=\"${action.note}\"$thoughtPart"
-            is AgentAction.ForgetMemory -> "forget_memory query=\"${action.query}\"$thoughtPart"
-            is AgentAction.Highlight -> "highlight shape=${action.shape.name} id=${action.id} x=${action.x} y=${action.y} label=\"${action.label}\"$thoughtPart"
-            is AgentAction.AskConfirm -> "ask_confirm reason=\"${action.reason}\"$thoughtPart"
-            is AgentAction.Done -> "done summary=\"${action.summary}\"$thoughtPart"
         }
     }
 
@@ -1147,8 +1513,6 @@ class AgentOrchestrator(
         if (mode == VisionMode.OFF) return false
         if (!isSafeForScreenshot(snapshot)) return false
         if (mode == VisionMode.ALWAYS) return true
-
-        // AUTO mode: capture only when screen is sparse/unlabeled or agent is stuck
         val labeledInteractive = snapshot.nodes.count {
             (it.isClickable || it.isEditable) && (it.text.isNotBlank() || it.description.isNotBlank())
         }
@@ -1165,33 +1529,14 @@ class AgentOrchestrator(
         return sensitiveApps.none { pkg.contains(it) }
     }
 
-    private fun isVisualScreenQuestion(command: String): Boolean {
-        val lower = command.lowercase()
-        val exact = listOf(
-            "what's on my screen", "whats on my screen", "what is on my screen",
-            "what's on screen", "whats on screen", "what is on screen",
-            "what's on the screen", "what is on the screen",
-            "describe this screen", "describe my screen", "describe the screen",
-            "see my screen", "look at my screen", "check my screen", "view my screen",
-            "read this screen", "read the screen", "read my screen", "analyze my screen",
-            "what do you see", "what app is open", "which app is open",
-            "स्क्रीन पर क्या है", "मेरी स्क्रीन देखो", "स्क्रीन पढ़ो"
-        )
-        if (exact.any { lower.contains(it) }) return true
-        return Regex("\\b(?:my|this|the|current)\\s+screen\\b").containsMatchIn(lower) &&
-            !Regex("\\b(?:screenshot|screen\\s*shot|brightness|lock|timeout|saver|wallpaper|rotate)\\b").containsMatchIn(lower)
-    }
-
     private fun extractSpeakableChunk(buffer: StringBuilder, isFirstChunk: Boolean): String? {
         val s = buffer.toString()
-        // Flush immediately on sentence terminator (. ! ? or Devanagari purna viram)
         val endIdx = s.indexOfFirst { it == '.' || it == '!' || it == '?' || it == '।' }
         if (endIdx >= 6) {
             val chunk = s.substring(0, endIdx + 1).trim()
             buffer.delete(0, endIdx + 1)
             return chunk.takeIf { it.isNotEmpty() }
         }
-        // Flush first chunk sooner so audio starts fast without waiting for the entire reply
         val minClauseLen = if (isFirstChunk) 22 else 42
         val minCommaPos = if (isFirstChunk) 12 else 18
         if (s.length >= minClauseLen) {
@@ -1218,117 +1563,10 @@ class AgentOrchestrator(
             lower.contains("trebuchet") || lower.endsWith(".home")
     }
 
-    /**
-     * Inverts the old broken default:
-     * Only send commands to the phone-control UI agent when the user actually asks
-     * to control the device OR explicitly asks to search/google/browse.
-     * Everything else (questions, explanations, advice, chat) answers directly!
-     */
-    private fun shouldAnswerConversationally(command: String): Boolean {
-        val lower = command.trim().lowercase().trimEnd('?', '.', '!')
-        if (lower.isEmpty()) return false
-
-        // Visual guidance / drawing requests (circle, box/square, arrow, highlight, "where to click") -> phone agent!
-        val isAnnotationRequest = Regex(
-            "\\b(?:where\\s+(?:to|do\\s+i|should\\s+i|can\\s+i)\\s+(?:click|tap|press|find|go)|show\\s+me\\s+where|highlight|circle\\s+(?:it|that|the)|draw\\s+(?:a\\s+|an\\s+)?(?:circle|box|square|arrow|highlight)|point\\s+(?:an\\s+)?arrow|mark\\s+(?:it|that|the))\\b"
-        ).containsMatchIn(lower) || lower.contains("कहाँ क्लिक") || lower.contains("कहां क्लिक") || lower.contains("हाईलाइट")
-        if (isAnnotationRequest) return false
-
-        // Explicit search requests DO go to the phone/browser agent
-        val explicitSearch = Regex(
-            "\\b(?:search(?:\\s+for|\\s+on)?|google|look\\s+up|browse|search\\s+karo|dhundo|khojo)\\b"
-        ).containsMatchIn(lower)
-        if (explicitSearch) return false
-
-        // Questions that happen to mention phone terms (e.g. "what is bluetooth", "how to save battery")
-        // should ALWAYS be answered conversationally, never searched in browser!
-        val clearQuestion = Regex(
-            "^(?:who|what|when|where|why|how|which|whose|whom|is|are|was|were|do|does|did|can|could|should|would|will|explain|define|describe|tell\\s+me|summarize|translate|calculate|convert|compare|suggest|recommend|give\\s+me|list|difference|meaning)\\b"
-        ).containsMatchIn(lower) ||
-            command.trim().endsWith("?") ||
-            Regex("^(?:कौन|क्या|कब|कहाँ|क्यों|कैसे|बताओ|समझाओ)\\b").containsMatchIn(command.trim())
-        if (clearQuestion && !Regex("^(?:open|launch|close|exit|turn\\s+on|turn\\s+off|toggle|enable|disable|call|dial|send|tap|click|press|scroll|swipe|type)\\b").containsMatchIn(lower)) {
-            return true
-        }
-
-        // Phone control action verbs -> route to phone agent
-        val phoneControlPatterns = listOf(
-            "\\b(?:open|launch|start|close|exit|quit|kill)\\b",
-            "\\b(?:scroll|swipe|tap|click|press|hold|long\\s+press|go\\s+back|go\\s+home|back|home)\\b",
-            "\\b(?:type|enter|send\\s+message|send\\s+whatsapp|send\\s+sms|call|dial|ring|text\\s+to|message\\s+to)\\b",
-            "\\b(?:turn\\s+on|turn\\s+off|switch\\s+on|switch\\s+off|toggle|enable|disable|mute|unmute|increase|decrease|set\\s+volume|set\\s+brightness|set\\s+alarm|set\\s+timer|play\\s+on|pause|resume|next\\s+song|previous\\s+song)\\b",
-            "\\b(?:screenshot|take\\s+a?\\s*photo|take\\s+a?\\s*selfie|record\\s+a?\\s*video|uninstall|install)\\b",
-            "\\b(?:on\\s+youtube|on\\s+whatsapp|on\\s+chrome|on\\s+instagram|on\\s+spotify|on\\s+maps|in\\s+settings)\\b"
-        )
-        if (phoneControlPatterns.any { Regex(it).containsMatchIn(lower) }) {
-            return false
-        }
-
-        // Default: answer directly instead of blindly searching the browser!
-        return true
-    }
-
-    private fun isScreenshotCommand(command: String): Boolean {
-        val lower = command.trim().lowercase().trimEnd('.', '!', '?')
-        val isQuestion = Regex("^(?:what|how|why|where|when|does|is|are)\\b").containsMatchIn(lower)
-        if (isQuestion) return false
-        val mentionsShot = lower.contains("screenshot") ||
-            lower.contains("screen shot") ||
-            lower.contains("screen capture") ||
-            lower.contains("स्क्रीनशॉट")
-        if (!mentionsShot) return false
-        val actionHint = Regex("\\b(?:take|took|capture|grab|make|save|get|snap|can\\s+you|could\\s+you|please|lo|le)\\b")
-            .containsMatchIn(lower) || lower == "screenshot" || lower == "screen shot"
-        return actionHint || lower.contains("स्क्रीनशॉट")
-    }
-
-    private fun extractDirectCloseApp(command: String): String? {
-        val cleaned = normalizeOpenCommand(command)
-        val lower = cleaned.lowercase()
-        if (lower.contains(" and ") || lower.contains(" then ") || lower.contains(" tab ")) {
-            return null
-        }
-
-        val currentAppPatterns = listOf(
-            "close this app", "close current app", "close the app", "close app",
-            "exit this app", "exit app", "quit this app", "quit app",
-            "इसे बंद करो", "ऐप बंद करो"
-        )
-        if (currentAppPatterns.any { lower == it }) {
-            return ""
-        }
-
-        val engMatch = Regex("^(?:close|exit|quit|shut)\\s+(.{2,28})$", RegexOption.IGNORE_CASE)
-            .matchEntire(cleaned)
-        if (engMatch != null) {
-            return engMatch.groupValues[1]
-                .replace(TRAILING_APP_FILLERS, "")
-                .trim()
-                .takeIf { it.isNotEmpty() && !it.equals("door", true) && !it.equals("eyes", true) }
-        }
-
-        val hiMatch = Regex("^(.{2,28})\\s+(?:बंद\\s+करो)$", RegexOption.IGNORE_CASE)
-            .matchEntire(cleaned)
-        if (hiMatch != null) {
-            return hiMatch.groupValues[1]
-                .replace(TRAILING_APP_FILLERS, "")
-                .trim()
-                .takeIf { it.isNotEmpty() }
-        }
-        return null
-    }
-
-    private fun isCloseOnlyGoal(command: String): Boolean {
-        val lower = normalizeOpenCommand(command).lowercase()
-        return Regex("^(?:close|exit|quit|shut)\\s+").containsMatchIn(lower) ||
-            Regex("(?:बंद\\s+करो)$").containsMatchIn(lower)
-    }
-
     private fun tryHandleMemoryCommand(command: String): String? {
         val raw = command.trim().trimEnd('.', '!', '?')
         val lower = raw.lowercase()
 
-        // 1. Reply language preference (remembered across restarts — English or Hindi only)
         val setsHindi = Regex("\\b(?:reply|respond|speak|talk|answer|chat)\\s+(?:to\\s+me\\s+)?in\\s+hindi\\b").containsMatchIn(lower) ||
             raw.contains("हिंदी में बोलो") || raw.contains("हिंदी में जवाब") || raw.contains("हिंदी में बात")
         if (setsHindi) {
@@ -1347,7 +1585,6 @@ class AgentOrchestrator(
             return "Okay, I'll match whatever language you use."
         }
 
-        // 2. Clear / show memories
         if (lower in listOf("clear memory", "clear all memory", "clear your memory", "forget everything")) {
             settingsStore.clearMemories()
             settingsStore.updateReplyLanguage(ReplyLanguage.AUTO)
@@ -1367,28 +1604,23 @@ class AgentOrchestrator(
             return "Here's what I remember: ${parts.joinToString(", ")}."
         }
 
-        // 3. Explicit "remember ..."
         val rememberMatch = Regex("^(?:please\\s+)?(?:remember\\s+that|remember|save\\s+to\\s+memory(?:\\s+that)?|याद\\s+रखना)\\s+(.{3,160})$", RegexOption.IGNORE_CASE)
             .matchEntire(raw)
         if (rememberMatch != null) {
-            val note = rememberMatch.groupValues[1].trim()
-            settingsStore.addMemory(note)
+            settingsStore.addMemory(rememberMatch.groupValues[1].trim())
             return localizedText(command, en = "Got it, I'll remember that.", hi = "ठीक है, मैं इसे याद रखूँगा।")
         }
 
-        // 4. Explicit "forget ..."
         val forgetMatch = Regex("^(?:please\\s+)?forget(?:\\s+about|\\s+that)?\\s+(.{2,80})$", RegexOption.IGNORE_CASE)
             .matchEntire(raw)
         if (forgetMatch != null) {
-            val query = forgetMatch.groupValues[1].trim()
-            val removed = settingsStore.forgetMemoryMatching(query)
+            val removed = settingsStore.forgetMemoryMatching(forgetMatch.groupValues[1].trim())
             return if (removed > 0) {
                 localizedText(command, en = "Done, I forgot that.", hi = "ठीक है, मैंने उसे भुला दिया।")
             } else {
                 localizedText(command, en = "I didn't have that saved.", hi = "मेरे पास ऐसा कुछ सेव नहीं था।")
             }
         }
-
         return null
     }
 
@@ -1396,26 +1628,38 @@ class AgentOrchestrator(
         return when (settingsStore.settings.value.replyLanguage) {
             ReplyLanguage.HINDI -> hi
             ReplyLanguage.ENGLISH -> en
-            ReplyLanguage.AUTO -> if (isHindiText(command)) hi else en
+            ReplyLanguage.AUTO -> if (CommandRouter.isHindiText(command)) hi else en
         }
     }
 
-    private fun isContinuePreviousCommand(command: String): Boolean {
-        val lower = command.trim().lowercase().trimEnd('.', '!', '?')
-        return lower in listOf(
-            "continue", "go on", "keep going", "finish", "finish that", "finish talking",
-            "resume", "repeat", "repeat that", "say that again", "what were you saying",
-            "आगे बोलो", "जारी रखो", "पूरा करो", "फिर से बोलो"
-        )
-    }
-
-    private fun isClearHighlightCommand(command: String): Boolean {
-        val lower = command.trim().lowercase().trimEnd('.', '!', '?')
-        return lower in listOf(
-            "clear highlight", "remove highlight", "hide highlight",
-            "clear circle", "remove circle", "clear arrow", "remove arrow",
-            "clear box", "remove box", "clear drawing"
-        )
+    private fun describeActionForLog(action: AgentAction, snapshot: ScreenSnapshot): String {
+        val thoughtPart = if (action.thought.isNotBlank()) " thought=\"${action.thought}\"" else ""
+        return when (action) {
+            is AgentAction.ClickNode -> {
+                val item = snapshot.itemForId(action.id)
+                val target = if (item?.isPassword == true) SecretMasker.PASSWORD_MASK else item?.displayLabel().orEmpty()
+                "click_node id=${action.id} target=\"$target\" xy=(${item?.centerX ?: -1},${item?.centerY ?: -1}) res=\"${item?.viewId.orEmpty()}\" win=${item?.windowType ?: "?"}$thoughtPart"
+            }
+            is AgentAction.Tap -> "tap x=${action.x} y=${action.y} space=${action.coordSpace}$thoughtPart"
+            is AgentAction.TypeText -> {
+                val item = snapshot.itemForId(action.id)
+                val masked = SecretMasker.maskActionText(action.text, isPassword = item?.isPassword == true)
+                "type_text id=${action.id} text=\"$masked\" submit=${action.submit} isPassword=${item?.isPassword == true}$thoughtPart"
+            }
+            is AgentAction.Wait -> "wait ms=${action.ms} reason=\"${action.reason}\"$thoughtPart"
+            is AgentAction.Scroll -> "scroll dir=${action.direction.name}$thoughtPart"
+            is AgentAction.Back -> "back$thoughtPart"
+            is AgentAction.Home -> "home$thoughtPart"
+            is AgentAction.OpenApp -> "open_app target=\"${action.packageOrName}\"$thoughtPart"
+            is AgentAction.CloseApp -> "close_app target=\"${action.packageOrName}\"$thoughtPart"
+            is AgentAction.TakeScreenshot -> "take_screenshot$thoughtPart"
+            is AgentAction.OpenSetting -> "open_setting setting=\"${action.settingName}\"$thoughtPart"
+            is AgentAction.SaveMemory -> "save_memory note=\"${action.note}\"$thoughtPart"
+            is AgentAction.ForgetMemory -> "forget_memory query=\"${action.query}\"$thoughtPart"
+            is AgentAction.Highlight -> "highlight shape=${action.shape.name} id=${action.id} x=${action.x} y=${action.y} label=\"${action.label}\"$thoughtPart"
+            is AgentAction.AskConfirm -> "ask_confirm reason=\"${action.reason}\"$thoughtPart"
+            is AgentAction.Done -> "done summary=\"${action.summary}\"$thoughtPart"
+        }
     }
 
     private fun semanticSignature(action: AgentAction, snapshot: ScreenSnapshot): String {
@@ -1427,7 +1671,8 @@ class AgentOrchestrator(
                 "click_sem:$res:$label"
             }
             is AgentAction.Tap -> "tap:${action.x / 40}:${action.y / 40}"
-            is AgentAction.TypeText -> "type:${action.text.lowercase()}"
+            is AgentAction.TypeText -> "type:${action.text.lowercase()}:${action.submit}"
+            is AgentAction.Wait -> "wait:${action.ms / 500}"
             is AgentAction.Scroll -> "scroll:${action.direction.name}"
             is AgentAction.Back -> "back"
             is AgentAction.Home -> "home"
@@ -1443,126 +1688,16 @@ class AgentOrchestrator(
         }
     }
 
-    private fun actionSignature(action: AgentAction, snapshot: ScreenSnapshot): String {
-        return when (action) {
-            is AgentAction.ClickNode -> {
-                val label = snapshot.itemForId(action.id)?.displayLabel().orEmpty().lowercase()
-                "click:${action.id}:$label"
-            }
-            is AgentAction.Tap -> "tap:${action.x / 30}:${action.y / 30}"
-            is AgentAction.TypeText -> "type:${action.id}:${action.text.lowercase()}"
-            is AgentAction.Scroll -> "scroll:${action.direction.name}"
-            is AgentAction.Back -> "back"
-            is AgentAction.Home -> "home"
-            is AgentAction.OpenApp -> "open_app:${action.packageOrName.lowercase()}"
-            is AgentAction.CloseApp -> "close_app:${action.packageOrName.lowercase()}"
-            is AgentAction.TakeScreenshot -> "take_screenshot"
-            is AgentAction.OpenSetting -> "open_setting:${action.settingName.lowercase()}"
-            is AgentAction.SaveMemory -> "save_memory:${action.note.lowercase()}"
-            is AgentAction.ForgetMemory -> "forget_memory:${action.query.lowercase()}"
-            is AgentAction.Highlight -> "highlight:${action.shape.name}:${action.id}:${action.label.lowercase()}"
-            is AgentAction.AskConfirm -> "confirm"
-            is AgentAction.Done -> "done"
-        }
-    }
-
-    private fun isHindiText(text: String): Boolean {
-        return text.any { it in '\u0900'..'\u097F' }
-    }
-
-    private fun extractDirectSetting(command: String): String? {
-        val lower = normalizeOpenCommand(command).lowercase()
-        if (lower.contains(" and ") || lower.contains(" then ") || lower.contains(" turn ") ||
-            lower.contains(" toggle ") || lower.contains(" enable ") || lower.contains(" disable ") ||
-            lower.contains(" switch ") || lower.contains(" band ") || lower.contains(" on ") ||
-            lower.contains(" off ")
-        ) {
-            return null
-        }
-
-        val settingKeywords = listOf(
-            "accessibility" to "accessibility",
-            "wifi" to "wifi",
-            "wi-fi" to "wifi",
-            "bluetooth" to "bluetooth",
-            "display" to "display",
-            "brightness" to "display",
-            "sound" to "sound",
-            "volume" to "sound",
-            "battery" to "battery",
-            "storage" to "storage",
-            "notifications" to "notifications",
-            "notification" to "notifications",
-            "location" to "location",
-            "developer options" to "developer options",
-            "developer" to "developer options",
-            "about phone" to "about phone",
-            "date and time" to "date and time",
-            "language" to "language",
-            "privacy" to "privacy",
-            "security" to "security",
-            "keyboard" to "keyboard",
-            "airplane mode" to "airplane mode",
-            "usage access" to "usage access",
-            "apps" to "apps"
-        )
-
-        val hasOpenVerb = Regex("^(?:open|go to|show|launch|start)\\s+").containsMatchIn(lower)
-        if (!hasOpenVerb) return null
-
-        for ((kw, target) in settingKeywords) {
-            if (Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(lower)) {
-                return target
-            }
-        }
-        return null
-    }
-
-    private fun isOpenOnlyGoal(command: String): Boolean {
-        val lower = normalizeOpenCommand(command).lowercase()
-        if (SECONDARY_ACTION_WORDS.any { Regex("\\b${Regex.escape(it)}\\b").containsMatchIn(lower) }) {
-            return false
-        }
-        return Regex("^(?:open|launch|start|go to)\\s+").containsMatchIn(lower)
-    }
-
-    private fun extractDirectOpenApp(command: String): String? {
-        val cleaned = normalizeOpenCommand(command)
-        val lower = cleaned.lowercase()
-        if (SECONDARY_ACTION_WORDS.any { Regex("\\b${Regex.escape(it)}\\b").containsMatchIn(lower) }) {
-            return null
-        }
-
-        // Skip "<app> settings" so AI navigates into the app's own settings instead of just opening the app
-        if (lower.contains("setting")) return null
-
-        val engMatch = Regex("^(?:open|launch|start)\\s+(.{2,28})$", RegexOption.IGNORE_CASE)
-            .matchEntire(cleaned)
-        if (engMatch != null) {
-            return engMatch.groupValues[1]
-                .replace(TRAILING_APP_FILLERS, "")
-                .trim()
-                .takeIf { it.isNotEmpty() }
-        }
-
-        return null
-    }
-
-    private fun normalizeOpenCommand(raw: String): String {
-        var s = raw.trim().trimEnd('.', '!', '?', ',')
-        s = s.replace(LEADING_FILLERS, "").trim()
-        s = s.replace(TRAILING_FILLERS, "").trim()
-        s = s.replace(Regex("^(?:the|my)\\s+", RegexOption.IGNORE_CASE), "").trim()
-        return s
-    }
-
-    fun stop(reason: String = "user_stop") {
+    fun stop(reason: String = "user_stop", cancelTask: Boolean = true) {
         bargeInMonitor.stop()
         val runToClose = activeRunId
         activeRunId = null
         activeJob?.cancel()
         activeJob = null
         voiceController.stopSpeaking()
+        if (cancelTask) {
+            taskStore?.markCompleted(TaskStatus.CANCELLED)
+        }
         if (runToClose != null) {
             runLogStore?.finishRun(runToClose, stopReason = reason)
         }
@@ -1614,21 +1749,15 @@ class AgentOrchestrator(
         return if (display.isNotBlank()) "Confirm tap: $display?" else "Confirm $match?"
     }
 
-    private fun formatActionLabel(
-        action: AgentAction,
-        snapshot: ScreenSnapshot
-    ): String {
+    private fun formatActionLabel(action: AgentAction, snapshot: ScreenSnapshot): String {
         return when (action) {
             is AgentAction.Tap -> "Tap screen"
-            is AgentAction.ClickNode -> {
-                val target = snapshot.itemForId(action.id)?.displayLabel() ?: "button"
-                "Tap $target"
-            }
+            is AgentAction.ClickNode -> "Tap ${snapshot.itemForId(action.id)?.displayLabel() ?: "button"}"
             is AgentAction.TypeText -> {
                 val item = snapshot.itemForId(action.id)
-                if (item?.isPassword == true) "Type password"
-                else "Type \"${action.text.take(18)}\""
+                if (item?.isPassword == true) "Type password" else "Type \"${action.text.take(18)}\""
             }
+            is AgentAction.Wait -> "Waiting"
             is AgentAction.Scroll -> "Scroll ${action.direction.name.lowercase()}"
             is AgentAction.Back -> "Back"
             is AgentAction.Home -> "Home"
@@ -1645,24 +1774,6 @@ class AgentOrchestrator(
     }
 
     companion object {
-        private val LEADING_FILLERS = Regex(
-            "^(?:please|hey|ok|okay|hi|hello|can you|could you|would you|just|kindly|please can you)\\s+",
-            RegexOption.IGNORE_CASE
-        )
-        private val TRAILING_FILLERS = Regex(
-            "\\s+(?:please|for me|now|right now|karo)$",
-            RegexOption.IGNORE_CASE
-        )
-        private val TRAILING_APP_FILLERS = Regex(
-            "\\s+(?:app|application)$",
-            RegexOption.IGNORE_CASE
-        )
-        private val SECONDARY_ACTION_WORDS = listOf(
-            "and", "then", "search", "find", "send", "type", "play", "message",
-            "call", "click", "tap", "take", "photo", "picture", "selfie", "video",
-            "record", "turn", "set", "check", "scroll", "delete", "buy", "order",
-            "post", "reply", "write", "aur", "phir", "bhejo", "kheecho", "lagao"
-        )
         private val SENSITIVE_KEYWORDS = listOf(
             "pay", "purchase", "buy now", "place order", "confirm order",
             "checkout", "transfer", "send", "delete", "remove", "uninstall"

@@ -2,11 +2,16 @@ package com.midive.agent.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.midive.agent.agent.AgentStateHolder
 import com.midive.agent.data.AgentAction
 import com.midive.agent.data.HighlightEvent
@@ -20,7 +25,9 @@ import kotlin.coroutines.resume
 
 data class ExecutionResult(
     val success: Boolean,
-    val detail: String
+    val detail: String,
+    val method: String = "",
+    val fallbackChain: List<String> = emptyList()
 )
 
 class ActionExecutor {
@@ -31,9 +38,10 @@ class ActionExecutor {
         snapshot: ScreenSnapshot?
     ): ExecutionResult {
         return when (action) {
-            is AgentAction.Tap -> performTap(service, action.x, action.y, snapshot)
+            is AgentAction.Tap -> performTap(service, action.x, action.y, snapshot, method = "gesture_tap")
             is AgentAction.ClickNode -> performClickNode(service, action.id, snapshot)
-            is AgentAction.TypeText -> performTypeText(service, action.id, action.text, snapshot)
+            is AgentAction.TypeText -> performTypeText(service, action.id, action.text, action.submit, snapshot)
+            is AgentAction.Wait -> performWait(action.ms, action.reason)
             is AgentAction.Scroll -> performScroll(service, action.direction, snapshot)
             is AgentAction.Back -> {
                 val ok = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
@@ -55,87 +63,230 @@ class ActionExecutor {
         }
     }
 
+    private suspend fun performWait(ms: Int, reason: String): ExecutionResult {
+        val safeMs = ms.coerceIn(250, 5_000)
+        delay(safeMs.toLong())
+        val suffix = reason.trim().take(48).let { if (it.isNotEmpty()) " ($it)" else "" }
+        return ExecutionResult(true, "Waited ${safeMs}ms$suffix", method = "wait")
+    }
+
     private suspend fun performClickNode(
         service: AccessibilityService,
         id: Int,
         snapshot: ScreenSnapshot?
     ): ExecutionResult {
         if (snapshot == null) {
-            return ExecutionResult(false, "no screen snapshot")
+            return ExecutionResult(false, "no screen snapshot", method = "missing_snapshot")
         }
         val item = snapshot.itemForId(id)
-        val node = snapshot.nodeForId(id)
-        if (node != null) {
-            if (item != null) {
-                AgentStateHolder.emitCursorTap(item.centerX.toFloat(), item.centerY.toFloat())
+        val cachedNode = snapshot.nodeForId(id)
+        val attempts = mutableListOf<String>()
+
+        val liveNode = if (item != null && service is MiDiveAccessibilityService) {
+            service.refreshNodeFor(item, cachedNode)
+        } else {
+            cachedNode
+        }
+
+        val label = item?.displayLabel()?.ifBlank { "button" } ?: "button"
+
+        if (liveNode != null) {
+            val liveRect = Rect()
+            liveNode.getBoundsInScreen(liveRect)
+            val cx = if (liveRect.width() > 0) liveRect.centerX() else (item?.centerX ?: 0)
+            val cy = if (liveRect.height() > 0) liveRect.centerY() else (item?.centerY ?: 0)
+            if (cx > 0 && cy > 0) {
+                AgentStateHolder.emitCursorTap(cx.toFloat(), cy.toFloat())
             }
-            val clicked = tryClickWithParentFallback(node)
-            if (clicked) {
-                val label = item?.displayLabel()?.ifBlank { "button" } ?: "button"
-                return ExecutionResult(true, "Clicked $label")
+
+            // 1. Direct node click
+            if (liveNode.isClickable && liveNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return ExecutionResult(true, "Clicked $label", method = "node_click", fallbackChain = attempts)
+            }
+            attempts.add("node_click_fail")
+
+            // 2. Clickable parent ancestor (up to 6 hops)
+            val parentHop = tryClickParentAncestors(liveNode, maxHops = 6)
+            if (parentHop > 0) {
+                attempts.add("parent_click_h$parentHop")
+                return ExecutionResult(true, "Clicked $label", method = "parent_click", fallbackChain = attempts)
+            }
+            attempts.add("parent_click_fail")
+
+            // 3. Try scroll-into-view if node appears clipped/off-screen, then click again
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && (liveRect.top <= 0 || liveRect.bottom >= snapshot.screenHeight)) {
+                val shown = liveNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+                attempts.add(if (shown) "show_on_screen_ok" else "show_on_screen_fail")
+                if (shown) {
+                    delay(200L)
+                    liveNode.refresh()
+                    if (liveNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return ExecutionResult(true, "Clicked $label", method = "scroll_into_view+node_click", fallbackChain = attempts)
+                    }
+                    liveNode.getBoundsInScreen(liveRect)
+                }
+            }
+
+            // 4. Gesture tap at refreshed center
+            if (cx > 0 && cy > 0) {
+                val tapX = if (liveRect.width() > 0) liveRect.centerX() else cx
+                val tapY = if (liveRect.height() > 0) liveRect.centerY() else cy
+                val tapRes = performTap(service, tapX, tapY, snapshot, method = "gesture_tap")
+                attempts.add(if (tapRes.success) "gesture_tap_ok" else "gesture_tap_fail")
+                return if (tapRes.success) {
+                    ExecutionResult(true, "Tapped $label", method = "gesture_tap", fallbackChain = attempts)
+                } else {
+                    tapRes.copy(fallbackChain = attempts)
+                }
             }
         }
+
         if (item != null) {
-            val tapRes = performTap(service, item.centerX, item.centerY, snapshot)
+            attempts.add("stale_node_fallback_tap")
+            val tapRes = performTap(service, item.centerX, item.centerY, snapshot, method = "cached_bounds_tap")
             return if (tapRes.success) {
-                ExecutionResult(true, "Tapped ${item.displayLabel()}")
+                ExecutionResult(true, "Tapped $label", method = "cached_bounds_tap", fallbackChain = attempts)
             } else {
-                tapRes
+                tapRes.copy(fallbackChain = attempts)
             }
         }
-        return ExecutionResult(false, "Item not found")
+        return ExecutionResult(false, "Item #$id not found on current screen", method = "not_found", fallbackChain = attempts)
     }
 
-    private fun tryClickWithParentFallback(start: AccessibilityNodeInfo): Boolean {
-        var current: AccessibilityNodeInfo? = start
-        var hops = 0
-        while (current != null && hops < 4) {
+    private fun tryClickParentAncestors(start: AccessibilityNodeInfo, maxHops: Int): Int {
+        var current: AccessibilityNodeInfo? = runCatching { start.parent }.getOrNull()
+        var hops = 1
+        while (current != null && hops <= maxHops) {
             if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                return true
+                return hops
             }
-            current = try {
-                current.parent
-            } catch (_: Exception) {
-                null
-            }
+            current = runCatching { current.parent }.getOrNull()
             hops++
         }
-        return start.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        return if (start.performAction(AccessibilityNodeInfo.ACTION_CLICK)) 0 else -1
     }
 
     private suspend fun performTypeText(
         service: AccessibilityService,
         id: Int,
         text: String,
+        submit: Boolean,
         snapshot: ScreenSnapshot?
     ): ExecutionResult {
         if (snapshot == null) {
-            return ExecutionResult(false, "no screen snapshot")
+            return ExecutionResult(false, "no screen snapshot", method = "missing_snapshot")
         }
-        val node = snapshot.nodeForId(id)
         val item = snapshot.itemForId(id)
-        if (node != null) {
-            if (item != null) {
-                AgentStateHolder.emitCursorTap(item.centerX.toFloat(), item.centerY.toFloat())
-            }
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            if (!node.isFocused && item != null) {
-                performTap(service, item.centerX, item.centerY, snapshot)
-            }
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }
-            val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (ok) {
-                val preview = if (item?.isPassword == true) "password" else text.take(20)
-                return ExecutionResult(true, "Typed $preview")
-            }
+        val cachedNode = snapshot.nodeForId(id)
+        val attempts = mutableListOf<String>()
+
+        var node = if (item != null && service is MiDiveAccessibilityService) {
+            service.refreshNodeFor(item, cachedNode)
+        } else {
+            cachedNode
+        } ?: service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+
+        if (node == null) {
+            return ExecutionResult(false, "Input field not found", method = "not_found")
+        }
+
+        val liveRect = Rect()
+        node.getBoundsInScreen(liveRect)
+        val cx = if (liveRect.width() > 0) liveRect.centerX() else (item?.centerX ?: 0)
+        val cy = if (liveRect.height() > 0) liveRect.centerY() else (item?.centerY ?: 0)
+        if (cx > 0 && cy > 0) {
+            AgentStateHolder.emitCursorTap(cx.toFloat(), cy.toFloat())
+        }
+
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        if (!node.isFocused && cx > 0 && cy > 0) {
+            performTap(service, cx, cy, snapshot, method = "focus_tap")
+            delay(180L)
+            node = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: node
+        }
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val isPw = item?.isPassword == true || node.isPassword
+        val preview = if (isPw) "[PASSWORD]" else text.take(24)
+
+        var typedMethod = ""
+        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            typedMethod = "set_text"
+        } else {
+            attempts.add("set_text_fail")
             val focused = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focused != null && focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                return ExecutionResult(true, "Typed text")
+                typedMethod = "focused_set_text"
+                node = focused
+            } else if (!isPw) {
+                attempts.add("focused_set_text_fail")
+                val pasted = runCatching {
+                    val cm = service.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("midive_input", text))
+                    (focused ?: node).performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                }.getOrDefault(false)
+                if (pasted) {
+                    typedMethod = "clipboard_paste"
+                    node = focused ?: node
+                }
             }
         }
-        return ExecutionResult(false, "Could not type")
+
+        if (typedMethod.isEmpty()) {
+            return ExecutionResult(false, "Could not type into field", method = "type_failed", fallbackChain = attempts)
+        }
+
+        var submitNote = ""
+        if (submit) {
+            delay(140L)
+            val imeOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } else false
+            if (imeOk) {
+                submitNote = " + enter"
+            } else {
+                val tappedKey = tryTapImeSubmitKey(service)
+                submitNote = if (tappedKey) " + ime_key" else " (submit not triggered)"
+            }
+        }
+
+        return ExecutionResult(
+            success = true,
+            detail = "Typed $preview$submitNote",
+            method = typedMethod,
+            fallbackChain = attempts
+        )
+    }
+
+    private suspend fun tryTapImeSubmitKey(service: AccessibilityService): Boolean {
+        val windows = runCatching { service.windows }.getOrNull() ?: return false
+        val imeWin = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } ?: return false
+        val root = runCatching { imeWin.root }.getOrNull() ?: return false
+        val targetKeywords = listOf("search", "enter", "send", "go", "done")
+        var hit: Rect? = null
+
+        fun scan(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 20 || hit != null) return
+            if (n.isVisibleToUser && n.isClickable) {
+                val label = "${n.text?.toString().orEmpty()} ${n.contentDescription?.toString().orEmpty()} ${n.viewIdResourceName.orEmpty()}".lowercase()
+                if (targetKeywords.any { label.contains(it) }) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    if (r.width() > 0 && r.height() > 0) hit = r
+                    return
+                }
+            }
+            for (i in 0 until n.childCount) {
+                val c = runCatching { n.getChild(i) }.getOrNull() ?: continue
+                scan(c, depth + 1)
+            }
+        }
+
+        scan(root, 0)
+        val rect = hit ?: return false
+        return dispatchTap(service, rect.centerX().toFloat(), rect.centerY().toFloat())
     }
 
     private suspend fun performScroll(
@@ -172,14 +323,19 @@ class ActionExecutor {
         service: AccessibilityService,
         x: Int,
         y: Int,
-        snapshot: ScreenSnapshot?
+        snapshot: ScreenSnapshot?,
+        method: String = "gesture_tap"
     ): ExecutionResult {
         val maxW = (snapshot?.screenWidth ?: service.resources.displayMetrics.widthPixels) - 1
         val maxH = (snapshot?.screenHeight ?: service.resources.displayMetrics.heightPixels) - 1
         val safeX = x.coerceIn(1, maxW.coerceAtLeast(1)).toFloat()
         val safeY = y.coerceIn(1, maxH.coerceAtLeast(1)).toFloat()
         val ok = dispatchTap(service, safeX, safeY)
-        return ExecutionResult(ok, if (ok) "tapped (${safeX.toInt()}, ${safeY.toInt()})" else "tap failed")
+        return ExecutionResult(
+            success = ok,
+            detail = if (ok) "tapped (${safeX.toInt()}, ${safeY.toInt()})" else "tap failed",
+            method = method
+        )
     }
 
     private fun performOpenApp(

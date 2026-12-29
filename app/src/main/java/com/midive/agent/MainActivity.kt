@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
                 val settings by app.settingsStore.settings.collectAsState()
                 val sessions by app.settingsStore.sessions.collectAsState()
                 val debugRuns by app.runLogStore.runs.collectAsState()
+                val activeTask by app.taskStore.activeTask.collectAsState()
                 val activeSessionId by app.settingsStore.activeSessionId.collectAsState()
                 val activeSession = remember(sessions, activeSessionId) {
                     sessions.firstOrNull { it.id == activeSessionId }
@@ -128,8 +129,8 @@ class MainActivity : ComponentActivity() {
                                 app.voiceController.stopSpeaking()
                             }
                             if (agentState.isRunning) {
-                                // Barge-in: stop current run and immediately listen
-                                app.orchestrator.stop(reason = "user_stop")
+                                // Pause current run without erasing the persisted task so voice can correct, answer, or stop
+                                app.orchestrator.stop(reason = "user_pause_for_voice", cancelTask = false)
                             }
                             if (!permissions.microphone) {
                                 micLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -173,10 +174,13 @@ class MainActivity : ComponentActivity() {
                                 activeProvider = settings.activeProvider,
                                 sessions = sessions,
                                 activeSession = activeSession,
+                                activeTask = activeTask,
                                 onMicTap = onMicTap,
                                 onRunCommand = { cmd -> app.orchestrator.startCommand(cmd, inputSource = "text") },
+                                onResumeTask = { app.orchestrator.resumeActiveTask(inputSource = "home_resume") },
+                                onDismissTask = { app.orchestrator.dismissActiveTask() },
                                 onNewSession = {
-                                    app.orchestrator.stop(reason = "new_session")
+                                    app.orchestrator.stop(reason = "new_session", cancelTask = true)
                                     app.settingsStore.startNewSession()
                                     AgentStateHolder.setIdle()
                                 },
@@ -286,6 +290,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onVisionModeChange = {
                                     app.settingsStore.updateVisionMode(it)
+                                },
+                                onMaxStepBudgetChange = {
+                                    app.settingsStore.updateMaxStepBudget(it)
                                 },
                                 onPreviewVoice = {
                                     app.voiceController.previewVoice(

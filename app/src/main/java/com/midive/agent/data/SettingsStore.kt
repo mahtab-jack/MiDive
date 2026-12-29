@@ -136,6 +136,7 @@ class SettingsStore(context: Context) {
                 ?.ifBlank { DEFAULT_LOCAL_WHISPER_MODEL }
                 ?: DEFAULT_LOCAL_WHISPER_MODEL,
             visionMode = visionMode,
+            maxStepBudget = prefs.getInt(KEY_MAX_STEP_BUDGET, AgentTask.DEFAULT_STEP_BUDGET).coerceIn(10, 60),
             showListeningPill = prefs.getBoolean(KEY_SHOW_LISTENING_PILL, false),
             showCursor = prefs.getBoolean(KEY_SHOW_CURSOR, true),
             screenGuidanceEnabled = prefs.getBoolean(KEY_SCREEN_GUIDANCE, true),
@@ -383,6 +384,12 @@ class SettingsStore(context: Context) {
         _settings.value = _settings.value.copy(visionMode = mode)
     }
 
+    fun updateMaxStepBudget(budget: Int) {
+        val safe = budget.coerceIn(10, 60)
+        prefs.edit().putInt(KEY_MAX_STEP_BUDGET, safe).apply()
+        _settings.value = _settings.value.copy(maxStepBudget = safe)
+    }
+
     fun updateKeepListening(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_KEEP_LISTENING, enabled).apply()
         _settings.value = _settings.value.copy(keepListening = enabled)
@@ -493,6 +500,7 @@ class SettingsStore(context: Context) {
         private const val KEY_SPEECH_ENGINE = "speech_engine"
         private const val KEY_LOCAL_WHISPER_MODEL = "local_whisper_model_id"
         private const val KEY_VISION_MODE = "vision_mode"
+        private const val KEY_MAX_STEP_BUDGET = "max_step_budget"
         private const val KEY_SHOW_LISTENING_PILL = "show_listening_pill"
         private const val KEY_SHOW_CURSOR = "show_cursor"
         private const val KEY_SCREEN_GUIDANCE = "screen_guidance_enabled"

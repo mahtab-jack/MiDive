@@ -7,6 +7,7 @@ import android.os.Looper
 import com.midive.agent.agent.AgentOrchestrator
 import com.midive.agent.agent.AgentStateHolder
 import com.midive.agent.data.SettingsStore
+import com.midive.agent.data.TaskStore
 import com.midive.agent.debug.RunLogStore
 import com.midive.agent.overlay.VoiceCaptureActivity
 import com.midive.agent.util.PermissionHelper
@@ -18,6 +19,9 @@ class MiDiveApp : Application() {
         private set
 
     lateinit var runLogStore: RunLogStore
+        private set
+
+    lateinit var taskStore: TaskStore
         private set
 
     lateinit var voiceController: VoiceController
@@ -35,8 +39,14 @@ class MiDiveApp : Application() {
         runLogStore = RunLogStore(this) {
             settingsStore.settings.value.providers.map { it.apiKey }
         }
+        taskStore = TaskStore(this)
         voiceController = VoiceController(this, settingsStore)
-        orchestrator = AgentOrchestrator(settingsStore, voiceController, runLogStore = runLogStore)
+        orchestrator = AgentOrchestrator(
+            settingsStore = settingsStore,
+            voiceController = voiceController,
+            runLogStore = runLogStore,
+            taskStore = taskStore
+        )
         orchestrator.hasMicrophoneCheck = { PermissionHelper.hasMicrophone(this) }
         orchestrator.onVoiceInterrupt = {
             triggerListeningNow(inputSource = "barge_in_voice")

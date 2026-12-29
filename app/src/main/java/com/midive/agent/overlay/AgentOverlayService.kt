@@ -156,7 +156,7 @@ class AgentOverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_AGENT) {
-            (application as MiDiveApp).orchestrator.stop(reason = "overlay_notification_stop")
+            (application as MiDiveApp).orchestrator.stop(reason = "overlay_notification_stop", cancelTask = true)
             (application as MiDiveApp).voiceController.stopListening()
         } else if (intent?.action == ACTION_HIDE) {
             (application as MiDiveApp).settingsStore.updateOverlayEnabled(false)
@@ -483,8 +483,8 @@ class AgentOverlayService : Service() {
             app.voiceController.stopSpeaking()
         }
         if (state.isRunning) {
-            // Barge-in: stop current run and immediately listen for updated voice input
-            app.orchestrator.stop(reason = "orb_tap_stop")
+            // Pause current run without wiping task so user can give a correction, side question, or say stop.
+            app.orchestrator.stop(reason = "orb_tap_pause", cancelTask = false)
         }
 
         app.orchestrator.prewarm()

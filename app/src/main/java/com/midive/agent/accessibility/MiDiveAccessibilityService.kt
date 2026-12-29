@@ -9,6 +9,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import com.midive.agent.agent.AgentStateHolder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 class MiDiveAccessibilityService : AccessibilityService() {
@@ -24,6 +26,12 @@ class MiDiveAccessibilityService : AccessibilityService() {
     private lateinit var extractor: ScreenSnapshotExtractor
     private val executor = ActionExecutor()
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
+    private val lastEventMs = AtomicLong(0L)
+    private val eventSeq = AtomicLong(0L)
+
+    @Volatile
+    var lastEventPackage: String = ""
+        private set
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -34,7 +42,78 @@ class MiDiveAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Snapshots are pulled on demand during active commands.
+        if (event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg.isNotEmpty() && pkg != packageName) {
+            lastEventPackage = pkg
+            lastEventMs.set(System.currentTimeMillis())
+            eventSeq.incrementAndGet()
+        }
+    }
+
+    fun currentEventSeq(): Long = eventSeq.get()
+
+    /**
+     * Waits for UI transitions/animations/splash screens to settle using live accessibility
+     * events instead of blind fixed delays. Optionally waits to leave a source package (e.g. launcher)
+     * and see at least [minNodesWhenLeaving] populated nodes.
+     */
+    suspend fun awaitUiSettle(
+        minWaitMs: Long = 220L,
+        quietMs: Long = 260L,
+        maxWaitMs: Long = 1_800L,
+        waitToLeavePackage: String? = null,
+        minNodesWhenLeaving: Int = 3
+    ): Long {
+        val startMs = System.currentTimeMillis()
+        if (minWaitMs > 0L) delay(minWaitMs)
+
+        while (true) {
+            val now = System.currentTimeMillis()
+            val elapsed = now - startMs
+            if (elapsed >= maxWaitMs) return elapsed
+
+            val leavePkg = waitToLeavePackage?.takeIf { it.isNotBlank() }
+            if (leavePkg != null) {
+                val snapPkg = runCatching { rootInActiveWindow?.packageName?.toString().orEmpty() }.getOrDefault("")
+                val stillOnSource = snapPkg.isBlank() || snapPkg == leavePkg || snapPkg == packageName
+                if (stillOnSource) {
+                    delay(110L)
+                    continue
+                }
+                // App switched, now wait until it renders actual content (not a blank splash screen).
+                val quickNodes = runCatching {
+                    val r = rootInActiveWindow
+                    if (r == null) 0 else countQuickVisibleNodes(r, 0, 12)
+                }.getOrDefault(0)
+                if (quickNodes < minNodesWhenLeaving && elapsed < maxWaitMs - 200L) {
+                    delay(140L)
+                    continue
+                }
+            }
+
+            val quietFor = now - lastEventMs.get()
+            if (quietFor >= quietMs) {
+                return elapsed
+            }
+            delay(80L)
+        }
+    }
+
+    private fun countQuickVisibleNodes(node: android.view.accessibility.AccessibilityNodeInfo, depth: Int, cap: Int): Int {
+        if (depth > 20 || !node.isVisibleToUser) return 0
+        var count = 0
+        if (!node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank() || node.isClickable) {
+            count++
+            if (count >= cap) return count
+        }
+        val childCount = node.childCount
+        for (i in 0 until childCount) {
+            val c = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            count += countQuickVisibleNodes(c, depth + 1, cap - count)
+            if (count >= cap) return count
+        }
+        return count
     }
 
     override fun onInterrupt() = Unit
@@ -55,6 +134,9 @@ class MiDiveAccessibilityService : AccessibilityService() {
     }
 
     fun captureSnapshot() = extractor.capture(this)
+
+    fun refreshNodeFor(item: com.midive.agent.data.UiNodeItem, fallback: android.view.accessibility.AccessibilityNodeInfo?) =
+        extractor.findMatchingLiveNode(this, item, fallback)
 
     suspend fun performAction(
         action: com.midive.agent.data.AgentAction,

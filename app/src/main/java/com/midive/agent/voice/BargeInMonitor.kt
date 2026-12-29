@@ -26,7 +26,7 @@ class BargeInMonitor {
     private val running = AtomicBoolean(false)
 
     @SuppressLint("MissingPermission")
-    fun start(duringPlayback: Boolean = false, onUserSpoke: () -> Unit) {
+    fun start(duringPlayback: Boolean = false, onUserSpoke: (peakRms: Float) -> Unit) {
         if (running.getAndSet(true)) return
 
         val threshold = if (duringPlayback) PLAYBACK_TRIGGER_THRESHOLD else TRIGGER_THRESHOLD
@@ -74,6 +74,7 @@ class BargeInMonitor {
 
             val chunk = ShortArray(800) // 50ms
             var loudFrames = 0
+            var peakRms = 0f
 
             try {
                 recorder.startRecording()
@@ -95,10 +96,11 @@ class BargeInMonitor {
                     val rms = sqrt(sumSq / read).toFloat()
 
                     if (rms > threshold) {
+                        if (rms > peakRms) peakRms = rms
                         loudFrames++
                         if (loudFrames >= requiredFrames) {
                             running.set(false)
-                            onUserSpoke()
+                            onUserSpoke(peakRms)
                             return@launch
                         }
                     } else {
@@ -122,11 +124,11 @@ class BargeInMonitor {
     }
 
     companion object {
-        // Requires ~250ms of sustained speech energy above background noise
-        private const val TRIGGER_THRESHOLD = 0.062f
-        private const val REQUIRED_LOUD_FRAMES = 5
-        // Slightly higher threshold while speaker is playing to avoid echo self-triggering
-        private const val PLAYBACK_TRIGGER_THRESHOLD = 0.105f
-        private const val PLAYBACK_REQUIRED_LOUD_FRAMES = 6
+        // Requires ~350ms of sustained speech energy well above ambient room noise
+        private const val TRIGGER_THRESHOLD = 0.095f
+        private const val REQUIRED_LOUD_FRAMES = 7
+        // Higher threshold while speaker is playing to avoid echo self-triggering
+        private const val PLAYBACK_TRIGGER_THRESHOLD = 0.135f
+        private const val PLAYBACK_REQUIRED_LOUD_FRAMES = 8
     }
 }
