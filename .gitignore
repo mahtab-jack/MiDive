@@ -1,0 +1,29 @@
+# Gradle
+.gradle/
+.kotlin/
+build/
+app/build/
+
+# Native CMake / NDK cache
+.cxx/
+app/.cxx/
+.externalNativeBuild/
+
+# Android Studio / IntelliJ
+*.iml
+.idea/
+local.properties
+
+# APKs & bundles
+*.apk
+*.aab
+*.ap_
+
+# Keystores
+*.jks
+*.keystore
+
+# Logs & temp
+*.log
+.DS_Store
+Thumbs.db

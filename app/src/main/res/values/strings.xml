@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MiDive</string>
+    <string name="accessibility_service_description">MiDive reads screen text and performs taps, typing, and scrolling for your voice commands.</string>
+    <string name="overlay_channel_name">Agent Overlay</string>
+    <string name="overlay_notification_title">MiDive ready</string>
+    <string name="overlay_notification_running">Running command</string>
+    <string name="overlay_action_stop">Stop</string>
+</resources>
