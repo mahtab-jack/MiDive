@@ -2,6 +2,7 @@ package com.midive.agent.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.midive.agent.security.KeystoreCipher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +31,7 @@ class SettingsStore(context: Context) {
 
     private fun readSettings(): AgentSettings {
         val rawProviders = prefs.getString(KEY_PROVIDERS, null)
+        var migratedPlaintextKey = false
         val providers = if (!rawProviders.isNullOrBlank()) {
             runCatching {
                 json.decodeFromString<List<ProviderConfig>>(rawProviders)
@@ -37,18 +39,25 @@ class SettingsStore(context: Context) {
         } else {
             emptyList()
         }.map { p ->
+            val decryptedKey = if (KeystoreCipher.isEncrypted(p.apiKey)) {
+                KeystoreCipher.decrypt(p.apiKey)
+            } else {
+                if (p.apiKey.isNotBlank()) migratedPlaintextKey = true
+                p.apiKey
+            }
+            val withDecrypted = p.copy(apiKey = decryptedKey)
             // Keep built-in Gemini provider refreshed with all active workable models
-            if (p.id == "gemini" && p.kind == ProviderKind.GEMINI) {
-                val merged = (GEMINI_ACTIVE_MODELS.map { it.id } + p.models).distinct()
+            if (withDecrypted.id == "gemini" && withDecrypted.kind == ProviderKind.GEMINI) {
+                val merged = (GEMINI_ACTIVE_MODELS.map { it.id } + withDecrypted.models).distinct()
                     .filterNot { it == "gemini-4-neon" || it == "gemini-3-flash" }
                 val validSelected = when {
-                    p.selectedModel == "gemini-3-flash" -> "gemini-3-flash-preview"
-                    p.selectedModel == "gemini-4-neon" -> DEFAULT_GEMINI_MODEL
-                    p.selectedModel.isBlank() -> DEFAULT_GEMINI_MODEL
-                    else -> p.selectedModel
+                    withDecrypted.selectedModel == "gemini-3-flash" -> "gemini-3-flash-preview"
+                    withDecrypted.selectedModel == "gemini-4-neon" -> DEFAULT_GEMINI_MODEL
+                    withDecrypted.selectedModel.isBlank() -> DEFAULT_GEMINI_MODEL
+                    else -> withDecrypted.selectedModel
                 }
-                p.copy(models = merged, selectedModel = validSelected)
-            } else p
+                withDecrypted.copy(models = merged, selectedModel = validSelected)
+            } else withDecrypted
         }.ifEmpty {
             // Migrate legacy single Gemini key/model if present
             val legacyKey = prefs.getString(KEY_LEGACY_API_KEY, "") ?: ""
@@ -77,7 +86,7 @@ class SettingsStore(context: Context) {
         val savedVoiceLang = prefs.getString(KEY_VOICE_LANG, DEFAULT_VOICE_LANG)
             ?.ifBlank { DEFAULT_VOICE_LANG }
             ?: DEFAULT_VOICE_LANG
-        val voiceLang = if (savedVoiceLang == "en-IN") DEFAULT_VOICE_LANG else savedVoiceLang
+        val voiceLang = savedVoiceLang
 
         val assistantName = prefs.getString(KEY_ASSISTANT_NAME, DEFAULT_ASSISTANT_NAME)
             ?.trim()
@@ -95,14 +104,9 @@ class SettingsStore(context: Context) {
         }.getOrDefault(VisionMode.AUTO)
 
         val replyLangName = prefs.getString(KEY_REPLY_LANGUAGE, ReplyLanguage.AUTO.name)
-        val replyLanguage = if (replyLangName == "HINGLISH") {
-            prefs.edit().putString(KEY_REPLY_LANGUAGE, ReplyLanguage.AUTO.name).apply()
-            ReplyLanguage.AUTO
-        } else {
-            runCatching {
-                ReplyLanguage.valueOf(replyLangName ?: ReplyLanguage.AUTO.name)
-            }.getOrDefault(ReplyLanguage.AUTO)
-        }
+        val replyLanguage = runCatching {
+            ReplyLanguage.valueOf(replyLangName ?: ReplyLanguage.AUTO.name)
+        }.getOrDefault(ReplyLanguage.AUTO)
 
         val memories = readMemories()
 
@@ -110,6 +114,11 @@ class SettingsStore(context: Context) {
         val highlightStyle = runCatching {
             HighlightStyle.valueOf(hlStyleName ?: HighlightStyle.AUTO.name)
         }.getOrDefault(HighlightStyle.AUTO)
+
+        if (migratedPlaintextKey) {
+            val encryptedList = providers.map { it.copy(apiKey = KeystoreCipher.encrypt(it.apiKey)) }
+            prefs.edit().putString(KEY_PROVIDERS, json.encodeToString(encryptedList)).apply()
+        }
 
         return AgentSettings(
             assistantName = assistantName,
@@ -143,7 +152,9 @@ class SettingsStore(context: Context) {
             highlightStyle = highlightStyle,
             keepListening = prefs.getBoolean(KEY_KEEP_LISTENING, false),
             voiceBargeIn = prefs.getBoolean(KEY_VOICE_BARGE_IN, true),
-            overlayEnabled = prefs.getBoolean(KEY_OVERLAY_ENABLED, false)
+            overlayEnabled = prefs.getBoolean(KEY_OVERLAY_ENABLED, false),
+            orbX = prefs.getInt(KEY_ORB_X, -1),
+            orbY = prefs.getInt(KEY_ORB_Y, -1)
         )
     }
 
@@ -158,8 +169,9 @@ class SettingsStore(context: Context) {
     private fun persistProviders(providers: List<ProviderConfig>, defaultId: String) {
         val safeProviders = providers.ifEmpty { listOf(defaultGeminiProvider()) }
         val safeDefaultId = if (safeProviders.any { it.id == defaultId }) defaultId else safeProviders.first().id
+        val encrypted = safeProviders.map { p -> p.copy(apiKey = KeystoreCipher.encrypt(p.apiKey)) }
         prefs.edit()
-            .putString(KEY_PROVIDERS, json.encodeToString(safeProviders))
+            .putString(KEY_PROVIDERS, json.encodeToString(encrypted))
             .putString(KEY_DEFAULT_PROVIDER_ID, safeDefaultId)
             .apply()
         _settings.value = _settings.value.copy(
@@ -310,6 +322,7 @@ class SettingsStore(context: Context) {
         when (current.replyLanguage) {
             ReplyLanguage.HINDI -> lines.add("ALWAYS reply in natural spoken Hindi (Devanagari script), regardless of what language the user speaks or types, unless they explicitly ask to switch.")
             ReplyLanguage.ENGLISH -> lines.add("ALWAYS reply in clear casual English, unless they explicitly ask to switch.")
+            ReplyLanguage.HINGLISH -> lines.add("ALWAYS reply in natural casual Hinglish using Roman script (friendly everyday Hindi mixed with English words, like texting in India).")
             ReplyLanguage.AUTO -> Unit
         }
         current.memories.forEach { item ->
@@ -355,6 +368,11 @@ class SettingsStore(context: Context) {
     fun updateOverlayEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_OVERLAY_ENABLED, enabled).apply()
         _settings.value = _settings.value.copy(overlayEnabled = enabled)
+    }
+
+    fun updateOrbPosition(x: Int, y: Int) {
+        prefs.edit().putInt(KEY_ORB_X, x).putInt(KEY_ORB_Y, y).apply()
+        _settings.value = _settings.value.copy(orbX = x, orbY = y)
     }
 
     fun updateShowListeningPill(show: Boolean) {
@@ -508,6 +526,8 @@ class SettingsStore(context: Context) {
         private const val KEY_KEEP_LISTENING = "keep_listening"
         private const val KEY_VOICE_BARGE_IN = "voice_barge_in"
         private const val KEY_OVERLAY_ENABLED = "overlay_enabled"
+        private const val KEY_ORB_X = "orb_pos_x"
+        private const val KEY_ORB_Y = "orb_pos_y"
         private const val KEY_SESSIONS = "sessions_v1"
         private const val MAX_SESSIONS = 40
         private const val MAX_MESSAGES_PER_SESSION = 80

@@ -215,7 +215,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onOpenBattery = { PermissionHelper.openBatteryOptimizationSettings(context) },
-                                onOpenUsageAccess = { PermissionHelper.openUsageAccessSettings(context) },
+                                onOpenNotificationAccess = { PermissionHelper.openNotificationListenerSettings(context) },
                                 onOpenWriteSettings = { PermissionHelper.openWriteSettings(context) }
                             )
                         }

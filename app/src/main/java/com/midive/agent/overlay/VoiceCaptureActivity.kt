@@ -132,11 +132,12 @@ class VoiceCaptureActivity : ComponentActivity() {
                     closeImmediately()
                 }
             )
-            // Release translucent window early when invisible so touch routing stays crisp
+            // Keep the non-touchable 1x1 host alive until recording finishes (Android 14/15 mic rules).
+            // Safety cap guarantees it can never linger if a recognizer stalls.
             if (!showBottomPill) {
                 window?.decorView?.postDelayed({
                     if (!isFinishing) closeImmediately()
-                }, 400L)
+                }, 25_000L)
             }
         }
     }

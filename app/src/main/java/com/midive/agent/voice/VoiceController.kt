@@ -216,11 +216,13 @@ class VoiceController(
         onError: (String) -> Unit
     ) {
         destroyRecognizer()
-        val hint = if (languageTag.startsWith("hi", ignoreCase = true)) {
-            "कैमरा खोलो, सेटिंग खोलो, स्क्रीनशॉट लो, बंद करो।"
-        } else {
-            cachedAppNames.take(15).joinToString(", ").let { apps ->
-                if (apps.isNotBlank()) "Open, close, screenshot, $apps." else "Open, close, screenshot, Discord, Camera, Settings."
+        val hint = when {
+            languageTag.startsWith("hi", ignoreCase = true) ->
+                "कैमरा खोलो, सेटिंग खोलो, यूट्यूब खोलो, टॉर्च जलाओ, स्क्रीनशॉट लो, बंद करो, आवाज़ बढ़ाओ।"
+            languageTag == "hinglish" || languageTag == "auto" ->
+                "EN+HI+Hinglish: Open YouTube, YouTube kholo, torch jalao, flashlight on karo, Discord band karo, volume badhao, battery kitni hai, screenshot lo, कैमरा खोलो, यूट्यूब पर लोफ़ी चलाओ, ${cachedAppNames.take(10).joinToString(", ")}"
+            else -> cachedAppNames.take(15).joinToString(", ").let { apps ->
+                if (apps.isNotBlank()) "Open, close, screenshot, flashlight, volume, $apps." else "Open, close, screenshot, Discord, Camera, Settings."
             }
         }
 
@@ -528,10 +530,29 @@ class VoiceController(
             if (langTag == "auto") {
                 if (!compatMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
-                    // Only list core languages to avoid ERROR_LANGUAGE_UNAVAILABLE on un-downloaded packs!
                     putExtra(
                         "android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES",
-                        ArrayList(listOf("en-US", "hi-IN"))
+                        ArrayList(listOf("hi-IN", "en-IN", "en-US"))
+                    )
+                    putExtra(
+                        RecognizerIntent.EXTRA_SUPPORTED_LANGUAGES,
+                        ArrayList(listOf("hi-IN", "en-IN", "en-US"))
+                    )
+                }
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
+            } else if (langTag == "hinglish") {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
+                if (!compatMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
+                    putExtra(
+                        "android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES",
+                        ArrayList(listOf("hi-IN", "en-IN", "en-US"))
+                    )
+                    putExtra(
+                        RecognizerIntent.EXTRA_SUPPORTED_LANGUAGES,
+                        ArrayList(listOf("hi-IN", "en-IN", "en-US"))
                     )
                 }
             } else {
@@ -749,8 +770,10 @@ class VoiceController(
             .orEmpty()
         val chosenEdge = resolveEdgeVoiceForLanguage(settings.edgeVoiceId, isHindi)
 
-        // 1. Orpheus (Open-Source Apache-2.0 on Groq LPU) for English
-        if (settings.voiceEngine == VoiceEngine.GROQ_ORPHEUS && !isHindi && groqKey.isNotBlank()) {
+        // 1. Orpheus (Open-Source Apache-2.0 on Groq LPU) for English (skip for Hindi/Hinglish!)
+        if (settings.voiceEngine == VoiceEngine.GROQ_ORPHEUS && !isHindi &&
+            settings.replyLanguage != com.midive.agent.data.ReplyLanguage.HINGLISH && groqKey.isNotBlank()
+        ) {
             val bytes = groqTts.synthesize(groqKey, clean, settings.groqVoiceId)
             if (bytes != null) return PreparedAudio.GroqWav(bytes, settings.groqVoiceId)
         }
@@ -792,7 +815,7 @@ class VoiceController(
                 )
                 if (!ok) {
                     _activeVoiceStatus.value = "Playing System TTS"
-                    speakSystem(clean, systemVoiceName, false, startOnce, finishOnce)
+                    speakSystem(clean, systemVoiceName, containsHindi(clean), startOnce, finishOnce)
                 }
             }
             is PreparedAudio.GeminiWav -> {
@@ -806,7 +829,7 @@ class VoiceController(
                 )
                 if (!ok) {
                     _activeVoiceStatus.value = "Playing System TTS"
-                    speakSystem(clean, systemVoiceName, false, startOnce, finishOnce)
+                    speakSystem(clean, systemVoiceName, containsHindi(clean), startOnce, finishOnce)
                 }
             }
             is PreparedAudio.EdgeMp3 -> {

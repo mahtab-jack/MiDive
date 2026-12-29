@@ -1,9 +1,11 @@
 package com.midive.agent.agent
 
+import android.content.Context
 import com.midive.agent.accessibility.CoordinateMapper
 import com.midive.agent.accessibility.MiDiveAccessibilityService
 import com.midive.agent.ai.AiAgentClient
 import com.midive.agent.data.AgentAction
+import com.midive.agent.device.DeviceController
 import com.midive.agent.data.AgentStatus
 import com.midive.agent.data.AgentTask
 import com.midive.agent.data.ConfirmRequest
@@ -41,7 +43,8 @@ class AgentOrchestrator(
     private val voiceController: VoiceController,
     private val aiClient: AiAgentClient = AiAgentClient(),
     private val runLogStore: RunLogStore? = null,
-    private val taskStore: TaskStore? = null
+    private val taskStore: TaskStore? = null,
+    private val appContext: Context? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val bargeInMonitor = BargeInMonitor()
@@ -350,6 +353,136 @@ class AgentOrchestrator(
                         res.detail.ifBlank { "Could not take a screenshot." }
                     }
                     finishWithSummary(session.id, reply, stopReason = if (res.success) "screenshot_done" else "execution_failed", runId = runId)
+                }
+                return
+            }
+
+            is LocalRouteMatch.Flashlight -> {
+                val ctx = appContext ?: MiDiveAccessibilityService.instance ?: return
+                runLogStore?.setRoute(runId, "shortcut_flashlight", "enabled=${shortcut.enabled}")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val res = DeviceController.setFlashlight(ctx, shortcut.enabled)
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "Flashlight success=${res.success}", res.detail)
+                    val reply = if (res.success) {
+                        if (shortcut.enabled) localizedText(command, en = "Flashlight is on.", hi = "टॉर्च चालू कर दी।")
+                        else localizedText(command, en = "Flashlight is off.", hi = "टॉर्च बंद कर दी।")
+                    } else res.detail
+                    finishWithSummary(session.id, reply, stopReason = if (res.success) "shortcut_done" else "execution_failed", runId = runId)
+                }
+                return
+            }
+
+            is LocalRouteMatch.Volume -> {
+                val ctx = appContext ?: MiDiveAccessibilityService.instance ?: return
+                runLogStore?.setRoute(runId, "shortcut_volume", "${shortcut.stream} ${shortcut.operation} ${shortcut.percent ?: ""}")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val res = DeviceController.controlVolume(ctx, shortcut.stream, shortcut.operation, shortcut.percent)
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "Volume success=${res.success}", res.detail)
+                    finishWithSummary(session.id, res.detail, stopReason = if (res.success) "shortcut_done" else "execution_failed", runId = runId)
+                }
+                return
+            }
+
+            is LocalRouteMatch.MediaControl -> {
+                val ctx = appContext ?: MiDiveAccessibilityService.instance ?: return
+                runLogStore?.setRoute(runId, "shortcut_media", shortcut.command)
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val res = DeviceController.mediaControl(ctx, shortcut.command)
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "Media success=${res.success}", res.detail)
+                    finishWithSummary(session.id, res.detail, stopReason = if (res.success) "shortcut_done" else "execution_failed", runId = runId)
+                }
+                return
+            }
+
+            is LocalRouteMatch.Brightness -> {
+                val ctx = appContext ?: MiDiveAccessibilityService.instance ?: return
+                runLogStore?.setRoute(runId, "shortcut_brightness", "${shortcut.mode} ${shortcut.percent ?: ""}")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val res = DeviceController.setBrightness(ctx, shortcut.mode, shortcut.percent)
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "Brightness success=${res.success}", res.detail)
+                    finishWithSummary(session.id, res.detail, stopReason = if (res.success) "shortcut_done" else "execution_failed", runId = runId)
+                }
+                return
+            }
+
+            is LocalRouteMatch.DeviceStatus -> {
+                val ctx = appContext ?: MiDiveAccessibilityService.instance ?: return
+                runLogStore?.setRoute(runId, "shortcut_device_status", shortcut.topic)
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val res = DeviceController.getDeviceStatus(ctx, shortcut.topic)
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "DeviceStatus ok", res.detail)
+                    finishWithSummary(session.id, res.detail, stopReason = "shortcut_done", runId = runId)
+                }
+                return
+            }
+
+            is LocalRouteMatch.SetAlarm -> {
+                val ctx = appContext ?: MiDiveAccessibilityService.instance ?: return
+                runLogStore?.setRoute(runId, "shortcut_alarm", "${shortcut.hour}:${shortcut.minute}")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val res = DeviceController.setAlarm(ctx, shortcut.hour, shortcut.minute, shortcut.message)
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "SetAlarm success=${res.success}", res.detail)
+                    finishWithSummary(session.id, res.detail, stopReason = if (res.success) "shortcut_done" else "execution_failed", runId = runId)
+                }
+                return
+            }
+
+            is LocalRouteMatch.SetTimer -> {
+                val ctx = appContext ?: MiDiveAccessibilityService.instance ?: return
+                runLogStore?.setRoute(runId, "shortcut_timer", "${shortcut.seconds}s")
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val res = DeviceController.setTimer(ctx, shortcut.seconds, shortcut.message)
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "SetTimer success=${res.success}", res.detail)
+                    finishWithSummary(session.id, res.detail, stopReason = if (res.success) "shortcut_done" else "execution_failed", runId = runId)
+                }
+                return
+            }
+
+            LocalRouteMatch.NotificationsPanel,
+            LocalRouteMatch.QuickSettings,
+            LocalRouteMatch.Recents,
+            LocalRouteMatch.LockScreen -> {
+                val svc = MiDiveAccessibilityService.instance ?: run {
+                    runLogStore?.setRoute(runId, "blocked_no_accessibility", "System panel requires Accessibility")
+                    finishRunLog(runId, "blocked_no_accessibility", "Turn on Accessibility first.")
+                    AgentStateHolder.setError("Turn on Accessibility first.")
+                    return
+                }
+                val act = when (shortcut) {
+                    LocalRouteMatch.NotificationsPanel -> AgentAction.NotificationsPanel()
+                    LocalRouteMatch.QuickSettings -> AgentAction.QuickSettings()
+                    LocalRouteMatch.Recents -> AgentAction.Recents()
+                    else -> AgentAction.LockScreen()
+                }
+                runLogStore?.setRoute(runId, "shortcut_system_action", act.javaClass.simpleName)
+                val session = settingsStore.ensureActiveSession(command)
+                settingsStore.appendMessage(session.id, MessageRole.USER, command)
+                AgentStateHolder.beginRun(command)
+                activeJob = scope.launch {
+                    val res = svc.performAction(act, null)
+                    runLogStore?.addEntry(runId, 1, LogEntryKind.EXECUTION, "${act.javaClass.simpleName} success=${res.success}", res.detail)
+                    finishWithSummary(session.id, res.detail, stopReason = if (res.success) "shortcut_done" else "execution_failed", runId = runId)
                 }
                 return
             }
@@ -1009,26 +1142,42 @@ class AgentOrchestrator(
                 }
 
                 val rawAction = stepReply.action
-                val action: AgentAction = if (rawAction is AgentAction.Tap) {
-                    val (mappedX, mappedY) = CoordinateMapper.toScreenPx(
-                        x = rawAction.x,
-                        y = rawAction.y,
-                        coordSpace = rawAction.coordSpace,
-                        screenWidth = activeSnap.screenWidth,
-                        screenHeight = activeSnap.screenHeight,
-                        imageWidth = shotData?.scaledWidth ?: 0,
-                        imageHeight = shotData?.scaledHeight ?: 0
-                    )
-                    if (rawAction.coordSpace != "screen") {
-                        runLogStore?.addEntry(
-                            runId,
-                            step,
-                            LogEntryKind.INFO,
-                            "Mapped tap (${rawAction.x},${rawAction.y}) [${rawAction.coordSpace}] -> ($mappedX,$mappedY) screen px"
+                val action: AgentAction = when (rawAction) {
+                    is AgentAction.Tap -> {
+                        val (mappedX, mappedY) = CoordinateMapper.toScreenPx(
+                            rawAction.x, rawAction.y, rawAction.coordSpace,
+                            activeSnap.screenWidth, activeSnap.screenHeight,
+                            shotData?.scaledWidth ?: 0, shotData?.scaledHeight ?: 0
                         )
+                        if (rawAction.coordSpace != "screen") {
+                            runLogStore?.addEntry(runId, step, LogEntryKind.INFO, "Mapped tap (${rawAction.x},${rawAction.y}) [${rawAction.coordSpace}] -> ($mappedX,$mappedY)")
+                        }
+                        rawAction.copy(x = mappedX, y = mappedY, coordSpace = "screen")
                     }
-                    rawAction.copy(x = mappedX, y = mappedY, coordSpace = "screen")
-                } else rawAction
+                    is AgentAction.LongPress -> if (rawAction.id == null) {
+                        val (mx, my) = CoordinateMapper.toScreenPx(rawAction.x, rawAction.y, rawAction.coordSpace, activeSnap.screenWidth, activeSnap.screenHeight, shotData?.scaledWidth ?: 0, shotData?.scaledHeight ?: 0)
+                        rawAction.copy(x = mx, y = my, coordSpace = "screen")
+                    } else rawAction
+                    is AgentAction.DoubleTap -> if (rawAction.id == null) {
+                        val (mx, my) = CoordinateMapper.toScreenPx(rawAction.x, rawAction.y, rawAction.coordSpace, activeSnap.screenWidth, activeSnap.screenHeight, shotData?.scaledWidth ?: 0, shotData?.scaledHeight ?: 0)
+                        rawAction.copy(x = mx, y = my, coordSpace = "screen")
+                    } else rawAction
+                    is AgentAction.Swipe -> {
+                        val (x1, y1) = CoordinateMapper.toScreenPx(rawAction.x1, rawAction.y1, rawAction.coordSpace, activeSnap.screenWidth, activeSnap.screenHeight, shotData?.scaledWidth ?: 0, shotData?.scaledHeight ?: 0)
+                        val (x2, y2) = CoordinateMapper.toScreenPx(rawAction.x2, rawAction.y2, rawAction.coordSpace, activeSnap.screenWidth, activeSnap.screenHeight, shotData?.scaledWidth ?: 0, shotData?.scaledHeight ?: 0)
+                        rawAction.copy(x1 = x1, y1 = y1, x2 = x2, y2 = y2, coordSpace = "screen")
+                    }
+                    is AgentAction.Drag -> {
+                        val (x1, y1) = CoordinateMapper.toScreenPx(rawAction.x1, rawAction.y1, rawAction.coordSpace, activeSnap.screenWidth, activeSnap.screenHeight, shotData?.scaledWidth ?: 0, shotData?.scaledHeight ?: 0)
+                        val (x2, y2) = CoordinateMapper.toScreenPx(rawAction.x2, rawAction.y2, rawAction.coordSpace, activeSnap.screenWidth, activeSnap.screenHeight, shotData?.scaledWidth ?: 0, shotData?.scaledHeight ?: 0)
+                        rawAction.copy(x1 = x1, y1 = y1, x2 = x2, y2 = y2, coordSpace = "screen")
+                    }
+                    is AgentAction.Pinch -> if (rawAction.centerX > 0 && rawAction.centerY > 0) {
+                        val (cx, cy) = CoordinateMapper.toScreenPx(rawAction.centerX, rawAction.centerY, rawAction.coordSpace, activeSnap.screenWidth, activeSnap.screenHeight, shotData?.scaledWidth ?: 0, shotData?.scaledHeight ?: 0)
+                        rawAction.copy(centerX = cx, centerY = cy, coordSpace = "screen")
+                    } else rawAction
+                    else -> rawAction
+                }
 
                 runLogStore?.addEntry(
                     runId,
@@ -1580,6 +1729,13 @@ class AgentOrchestrator(
             return "Got it, I'll reply in English from now on."
         }
 
+        val setsHinglish = Regex("\\b(?:reply|respond|speak|talk|answer|chat)\\s+(?:to\\s+me\\s+)?in\\s+hinglish\\b").containsMatchIn(lower) ||
+            lower.contains("hinglish mein") || raw.contains("हिंग्लिश में")
+        if (setsHinglish) {
+            settingsStore.updateReplyLanguage(ReplyLanguage.HINGLISH)
+            return "Theek hai, ab se main Hinglish mein reply karunga."
+        }
+
         if (lower in listOf("reset language", "auto language", "match my language")) {
             settingsStore.updateReplyLanguage(ReplyLanguage.AUTO)
             return "Okay, I'll match whatever language you use."
@@ -1628,6 +1784,7 @@ class AgentOrchestrator(
         return when (settingsStore.settings.value.replyLanguage) {
             ReplyLanguage.HINDI -> hi
             ReplyLanguage.ENGLISH -> en
+            ReplyLanguage.HINGLISH -> en
             ReplyLanguage.AUTO -> if (CommandRouter.isHindiText(command)) hi else en
         }
     }
@@ -1644,8 +1801,42 @@ class AgentOrchestrator(
             is AgentAction.TypeText -> {
                 val item = snapshot.itemForId(action.id)
                 val masked = SecretMasker.maskActionText(action.text, isPassword = item?.isPassword == true)
-                "type_text id=${action.id} text=\"$masked\" submit=${action.submit} isPassword=${item?.isPassword == true}$thoughtPart"
+                "type_text id=${action.id} mode=${action.mode} text=\"$masked\" submit=${action.submit} isPassword=${item?.isPassword == true}$thoughtPart"
             }
+            is AgentAction.ClearText -> "clear_text id=${action.id}$thoughtPart"
+            is AgentAction.PressEnter -> "press_enter$thoughtPart"
+            is AgentAction.LongPress -> "long_press id=${action.id} xy=(${action.x},${action.y})$thoughtPart"
+            is AgentAction.DoubleTap -> "double_tap id=${action.id} xy=(${action.x},${action.y})$thoughtPart"
+            is AgentAction.Swipe -> "swipe (${action.x1},${action.y1})->(${action.x2},${action.y2})$thoughtPart"
+            is AgentAction.Drag -> "drag (${action.x1},${action.y1})->(${action.x2},${action.y2})$thoughtPart"
+            is AgentAction.Pinch -> "pinch zoomIn=${action.zoomIn}$thoughtPart"
+            is AgentAction.CopyText -> "copy_text id=${action.id}$thoughtPart"
+            is AgentAction.PasteText -> "paste_text id=${action.id}$thoughtPart"
+            is AgentAction.ReadClipboard -> "read_clipboard$thoughtPart"
+            is AgentAction.ReadScreen -> "read_screen$thoughtPart"
+            is AgentAction.Recents -> "recents$thoughtPart"
+            is AgentAction.NotificationsPanel -> "notifications_panel$thoughtPart"
+            is AgentAction.QuickSettings -> "quick_settings$thoughtPart"
+            is AgentAction.LockScreen -> "lock_screen$thoughtPart"
+            is AgentAction.Flashlight -> "flashlight enabled=${action.enabled}$thoughtPart"
+            is AgentAction.Volume -> "volume ${action.stream} ${action.operation} ${action.percent ?: ""}$thoughtPart"
+            is AgentAction.MediaControl -> "media ${action.command}$thoughtPart"
+            is AgentAction.Brightness -> "brightness ${action.mode} ${action.percent ?: ""}$thoughtPart"
+            is AgentAction.DeviceStatus -> "device_status topic=${action.topic}$thoughtPart"
+            is AgentAction.SetAlarm -> "set_alarm ${action.hour}:${action.minute} msg=\"${action.message}\"$thoughtPart"
+            is AgentAction.SetTimer -> "set_timer ${action.seconds}s msg=\"${action.message}\"$thoughtPart"
+            is AgentAction.CreateCalendarEvent -> "create_event title=\"${action.title}\"$thoughtPart"
+            is AgentAction.CallNumber -> "call number=\"${action.number}\"$thoughtPart"
+            is AgentAction.DraftSms -> "draft_sms to=\"${action.number}\"$thoughtPart"
+            is AgentAction.DraftEmail -> "draft_email to=\"${action.to}\" subj=\"${action.subject}\"$thoughtPart"
+            is AgentAction.OpenMaps -> "open_maps q=\"${action.query}\" nav=${action.navigate}$thoughtPart"
+            is AgentAction.WebSearch -> "web_search q=\"${action.query}\"$thoughtPart"
+            is AgentAction.OpenUrl -> "open_url url=\"${action.url}\"$thoughtPart"
+            is AgentAction.ShareText -> "share_text len=${action.text.length}$thoughtPart"
+            is AgentAction.FileOp -> "file_op op=${action.operation} name=\"${action.fileName}\"$thoughtPart"
+            is AgentAction.ListNotifications -> "list_notifications filter=\"${action.appFilter}\"$thoughtPart"
+            is AgentAction.ReplyNotification -> "reply_notification target=\"${action.target}\"$thoughtPart"
+            is AgentAction.DismissNotification -> "dismiss_notification target=\"${action.target}\"$thoughtPart"
             is AgentAction.Wait -> "wait ms=${action.ms} reason=\"${action.reason}\"$thoughtPart"
             is AgentAction.Scroll -> "scroll dir=${action.direction.name}$thoughtPart"
             is AgentAction.Back -> "back$thoughtPart"
@@ -1658,7 +1849,7 @@ class AgentOrchestrator(
             is AgentAction.ForgetMemory -> "forget_memory query=\"${action.query}\"$thoughtPart"
             is AgentAction.Highlight -> "highlight shape=${action.shape.name} id=${action.id} x=${action.x} y=${action.y} label=\"${action.label}\"$thoughtPart"
             is AgentAction.AskConfirm -> "ask_confirm reason=\"${action.reason}\"$thoughtPart"
-            is AgentAction.Done -> "done summary=\"${action.summary}\"$thoughtPart"
+            is AgentAction.Done -> "done verified=${action.verified} summary=\"${action.summary}\" evidence=\"${action.evidence}\"$thoughtPart"
         }
     }
 
@@ -1671,7 +1862,41 @@ class AgentOrchestrator(
                 "click_sem:$res:$label"
             }
             is AgentAction.Tap -> "tap:${action.x / 40}:${action.y / 40}"
-            is AgentAction.TypeText -> "type:${action.text.lowercase()}:${action.submit}"
+            is AgentAction.TypeText -> "type:${action.mode}:${action.text.lowercase()}:${action.submit}"
+            is AgentAction.ClearText -> "clear:${action.id}"
+            is AgentAction.PressEnter -> "enter"
+            is AgentAction.LongPress -> "long_press:${action.id}:${action.x / 40}:${action.y / 40}"
+            is AgentAction.DoubleTap -> "double_tap:${action.id}:${action.x / 40}:${action.y / 40}"
+            is AgentAction.Swipe -> "swipe:${action.x1 / 50}:${action.y1 / 50}:${action.x2 / 50}:${action.y2 / 50}"
+            is AgentAction.Drag -> "drag:${action.x1 / 50}:${action.y1 / 50}:${action.x2 / 50}:${action.y2 / 50}"
+            is AgentAction.Pinch -> "pinch:${action.zoomIn}"
+            is AgentAction.CopyText -> "copy:${action.id}"
+            is AgentAction.PasteText -> "paste:${action.id}"
+            is AgentAction.ReadClipboard -> "read_clipboard"
+            is AgentAction.ReadScreen -> "read_screen"
+            is AgentAction.Recents -> "recents"
+            is AgentAction.NotificationsPanel -> "notif_panel"
+            is AgentAction.QuickSettings -> "quick_settings"
+            is AgentAction.LockScreen -> "lock_screen"
+            is AgentAction.Flashlight -> "flashlight:${action.enabled}"
+            is AgentAction.Volume -> "volume:${action.stream}:${action.operation}:${action.percent}"
+            is AgentAction.MediaControl -> "media:${action.command}"
+            is AgentAction.Brightness -> "brightness:${action.mode}:${action.percent}"
+            is AgentAction.DeviceStatus -> "status:${action.topic}"
+            is AgentAction.SetAlarm -> "alarm:${action.hour}:${action.minute}"
+            is AgentAction.SetTimer -> "timer:${action.seconds}"
+            is AgentAction.CreateCalendarEvent -> "event:${action.title}"
+            is AgentAction.CallNumber -> "call:${action.number}"
+            is AgentAction.DraftSms -> "sms:${action.number}"
+            is AgentAction.DraftEmail -> "email:${action.to}"
+            is AgentAction.OpenMaps -> "maps:${action.query}"
+            is AgentAction.WebSearch -> "web:${action.query}"
+            is AgentAction.OpenUrl -> "url:${action.url}"
+            is AgentAction.ShareText -> "share:${action.text.take(20)}"
+            is AgentAction.FileOp -> "file:${action.operation}:${action.fileName}"
+            is AgentAction.ListNotifications -> "list_notif:${action.appFilter}"
+            is AgentAction.ReplyNotification -> "reply_notif:${action.target}"
+            is AgentAction.DismissNotification -> "dismiss_notif:${action.target}"
             is AgentAction.Wait -> "wait:${action.ms / 500}"
             is AgentAction.Scroll -> "scroll:${action.direction.name}"
             is AgentAction.Back -> "back"
@@ -1730,22 +1955,45 @@ class AgentOrchestrator(
         action: AgentAction,
         snapshot: ScreenSnapshot
     ): String? {
-        val label = when (action) {
-            is AgentAction.ClickNode -> {
-                snapshot.itemForId(action.id)?.let { "${it.text} ${it.description} ${it.viewId}" }
+        return when (action) {
+            is AgentAction.ReplyNotification -> "Reply to ${action.target}: \"${action.message.take(40)}\"?"
+            is AgentAction.FileOp -> if (action.operation.lowercase() in setOf("delete", "remove")) {
+                "Delete file \"${action.fileName}\"?"
+            } else null
+            is AgentAction.CallNumber -> "Open dialer to call ${action.number}?"
+            is AgentAction.OpenSetting -> {
+                val s = action.settingName.lowercase()
+                if (s.contains("security") || s.contains("lock") || s.contains("biometric") || s.contains("admin") || s.contains("privacy")) {
+                    "Open security setting: ${action.settingName}?"
+                } else null
+            }
+            is AgentAction.ClickNode -> checkNodeSensitive(snapshot.itemForId(action.id))
+            is AgentAction.LongPress -> {
+                val item = action.id?.let { snapshot.itemForId(it) } ?: findNodeAt(snapshot, action.x, action.y)
+                checkNodeSensitive(item)
+            }
+            is AgentAction.Tap -> {
+                // Guard coordinate taps too (never let coordinate taps bypass sensitive confirmation!).
+                checkNodeSensitive(findNodeAt(snapshot, action.x, action.y))
             }
             else -> null
-        } ?: return null
+        }
+    }
 
-        val lower = label.lowercase()
+    private fun findNodeAt(snapshot: ScreenSnapshot, x: Int, y: Int): com.midive.agent.data.UiNodeItem? {
+        return snapshot.nodes
+            .filter { it.isClickable && it.bounds.contains(x, y) }
+            .minByOrNull { it.bounds.width() * it.bounds.height() }
+    }
+
+    private fun checkNodeSensitive(item: com.midive.agent.data.UiNodeItem?): String? {
+        item ?: return null
+        val label = "${item.text} ${item.description} ${item.viewId}".lowercase()
         val match = SENSITIVE_KEYWORDS.firstOrNull { kw ->
-            Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(lower)
+            if (kw.any { it in '\u0900'..'\u097F' }) label.contains(kw)
+            else Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(label)
         } ?: return null
-
-        val display = snapshot.itemForId((action as AgentAction.ClickNode).id)
-            ?.displayLabel()
-            ?.take(28)
-            .orEmpty()
+        val display = item.displayLabel().take(28)
         return if (display.isNotBlank()) "Confirm tap: $display?" else "Confirm $match?"
     }
 
@@ -1755,8 +2003,44 @@ class AgentOrchestrator(
             is AgentAction.ClickNode -> "Tap ${snapshot.itemForId(action.id)?.displayLabel() ?: "button"}"
             is AgentAction.TypeText -> {
                 val item = snapshot.itemForId(action.id)
-                if (item?.isPassword == true) "Type password" else "Type \"${action.text.take(18)}\""
+                if (item?.isPassword == true) "Type password"
+                else if (action.mode == "clear") "Clear text"
+                else "Type \"${action.text.take(18)}\""
             }
+            is AgentAction.ClearText -> "Clear text"
+            is AgentAction.PressEnter -> "Press Enter"
+            is AgentAction.LongPress -> "Long press"
+            is AgentAction.DoubleTap -> "Double tap"
+            is AgentAction.Swipe -> "Swipe"
+            is AgentAction.Drag -> "Drag"
+            is AgentAction.Pinch -> if (action.zoomIn) "Zoom in" else "Zoom out"
+            is AgentAction.CopyText -> "Copy text"
+            is AgentAction.PasteText -> "Paste text"
+            is AgentAction.ReadClipboard -> "Read clipboard"
+            is AgentAction.ReadScreen -> "Read screen"
+            is AgentAction.Recents -> "Recents"
+            is AgentAction.NotificationsPanel -> "Notifications panel"
+            is AgentAction.QuickSettings -> "Quick settings"
+            is AgentAction.LockScreen -> "Lock screen"
+            is AgentAction.Flashlight -> if (action.enabled) "Flashlight on" else "Flashlight off"
+            is AgentAction.Volume -> "Volume ${action.operation}"
+            is AgentAction.MediaControl -> "Media ${action.command}"
+            is AgentAction.Brightness -> "Brightness"
+            is AgentAction.DeviceStatus -> "Status"
+            is AgentAction.SetAlarm -> "Set alarm"
+            is AgentAction.SetTimer -> "Set timer"
+            is AgentAction.CreateCalendarEvent -> "Calendar event"
+            is AgentAction.CallNumber -> "Call"
+            is AgentAction.DraftSms -> "SMS draft"
+            is AgentAction.DraftEmail -> "Email draft"
+            is AgentAction.OpenMaps -> "Maps"
+            is AgentAction.WebSearch -> "Web search"
+            is AgentAction.OpenUrl -> "Open URL"
+            is AgentAction.ShareText -> "Share"
+            is AgentAction.FileOp -> "File ${action.operation}"
+            is AgentAction.ListNotifications -> "Read notifications"
+            is AgentAction.ReplyNotification -> "Reply notification"
+            is AgentAction.DismissNotification -> "Dismiss notification"
             is AgentAction.Wait -> "Waiting"
             is AgentAction.Scroll -> "Scroll ${action.direction.name.lowercase()}"
             is AgentAction.Back -> "Back"
@@ -1775,8 +2059,11 @@ class AgentOrchestrator(
 
     companion object {
         private val SENSITIVE_KEYWORDS = listOf(
-            "pay", "purchase", "buy now", "place order", "confirm order",
-            "checkout", "transfer", "send", "delete", "remove", "uninstall"
+            "pay", "purchase", "buy", "buy now", "place order", "confirm order",
+            "checkout", "transfer", "send", "delete", "remove", "uninstall",
+            "install", "publish", "post", "reset", "erase", "factory",
+            "भुगतान", "पेमेंट", "खरीद", "भेज", "हटा", "डिलीट", "इंस्टॉल",
+            "bhejo", "khareedo", "hatao", "bhugtan"
         )
     }
 }

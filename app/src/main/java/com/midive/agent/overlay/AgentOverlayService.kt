@@ -10,6 +10,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -180,6 +181,17 @@ class AgentOverlayService : Service() {
         AgentStateHolder.setOverlayRunning(false)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val cv = characterView ?: return
+        val maxX = (resources.displayMetrics.widthPixels - charSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+        val maxY = (resources.displayMetrics.heightPixels - charSizePx - dp(24)).coerceAtLeast(dp(24))
+        charParams.x = charParams.x.coerceIn(edgeMarginPx, maxX)
+        charParams.y = charParams.y.coerceIn(dp(24), maxY)
+        runCatching { windowManager.updateViewLayout(cv, charParams) }
+        repositionAttachedPill()
+    }
+
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
@@ -197,6 +209,12 @@ class AgentOverlayService : Service() {
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
 
+        val savedSettings = (application as MiDiveApp).settingsStore.settings.value
+        val maxX = (screenW - charSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+        val maxY = (screenH - charSizePx - dp(24)).coerceAtLeast(dp(24))
+        val initX = if (savedSettings.orbX >= 0) savedSettings.orbX.coerceIn(edgeMarginPx, maxX) else maxX
+        val initY = if (savedSettings.orbY >= 0) savedSettings.orbY.coerceIn(dp(24), maxY) else (screenH * 0.46f).toInt().coerceIn(dp(24), maxY)
+
         val overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         charParams = WindowManager.LayoutParams(
             charSizePx,
@@ -207,8 +225,8 @@ class AgentOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenW - charSizePx - edgeMarginPx
-            y = (screenH * 0.46f).toInt()
+            x = initX
+            y = initY
         }
 
         val charView = AgentCharacterView(this)
@@ -468,6 +486,7 @@ class AgentOverlayService : Service() {
             }
             start()
         }
+        (application as MiDiveApp).settingsStore.updateOrbPosition(targetX, charParams.y)
     }
 
     private fun onCharacterTapped() {
@@ -682,9 +701,15 @@ class AgentOverlayService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopIntent = PendingIntent.getService(
+        val stopTaskIntent = PendingIntent.getService(
             this,
             1,
+            Intent(this, AgentOverlayService::class.java).apply { action = ACTION_STOP_AGENT },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val hideIntent = PendingIntent.getService(
+            this,
+            2,
             Intent(this, AgentOverlayService::class.java).apply { action = ACTION_HIDE },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -697,7 +722,8 @@ class AgentOverlayService : Service() {
             )
             .setOngoing(true)
             .setContentIntent(openAppIntent)
-            .addAction(0, getString(R.string.overlay_action_stop), stopIntent)
+            .addAction(0, getString(R.string.overlay_action_stop), stopTaskIntent)
+            .addAction(0, getString(R.string.overlay_action_hide), hideIntent)
             .build()
     }
 

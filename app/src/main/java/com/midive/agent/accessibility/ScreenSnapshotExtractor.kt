@@ -635,17 +635,19 @@ class ScreenSnapshotExtractor(private val appPackage: String) {
         private const val MAX_NODES = 120
         private const val MAX_PURE_SCROLLABLES = 6
         private const val MAX_IME_NODES = 10
-        private const val MAX_TEXT_LEN = 72
-        private const val MAX_DESC_LEN = 56
-        private const val MAX_HINT_LEN = 40
-        private const val MAX_RES_LEN = 28
+        private const val MAX_TEXT_LEN = 140
+        private const val MAX_DESC_LEN = 64
+        private const val MAX_HINT_LEN = 48
+        private const val MAX_RES_LEN = 32
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val PRIORITY_KEYWORDS = listOf(
             "search", "find", "menu", "profile", "avatar", "account", "you",
             "send", "submit", "allow", "deny", "ok", "cancel", "continue", "done",
             "next", "play", "pause", "close", "back", "home", "more", "options",
             "settings", "share", "notifications", "message", "chat", "add", "create",
-            "खोजें", "सर्च", "प्रोफाइल", "भेजें", "चलाएं", "अनुमति"
+            "skip", "skip ad", "ad_skip", "dismiss", "no thanks", "not now", "got it",
+            "accept", "reject", "while using", "close_button", "interstitial", "×", "✕",
+            "खोजें", "सर्च", "प्रोफाइल", "भेजें", "चलाएं", "अनुमति", "छोड़ें", "बंद"
         )
         private val IME_ACTION_WORDS = listOf(
             "search", "enter", "send", "done", "go", "next", "submit", "action"

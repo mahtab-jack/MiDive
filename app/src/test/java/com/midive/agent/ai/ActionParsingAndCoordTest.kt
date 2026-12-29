@@ -67,4 +67,42 @@ class ActionParsingAndCoordTest {
         val ask = client.parseRouteDecision("""{"route":"ask_user","reply":"Which contact?"}""")
         assertEquals(ModelRouteKind.ASK_USER, ask.route)
     }
+
+    @Test
+    fun parsesNewDeviceFileGestureAppendAndVerifiedDoneActions() {
+        val client = AiAgentClient()
+
+        val torch = client.parseAction("""{"action":"flashlight","enabled":true}""") as AgentAction.Flashlight
+        assertTrue(torch.enabled)
+
+        val vol = client.parseAction("""{"action":"volume","stream":"music","op":"set","percent":65}""") as AgentAction.Volume
+        assertEquals("music", vol.stream)
+        assertEquals("set", vol.operation)
+        assertEquals(65, vol.percent)
+
+        val append = client.parseAction("""{"action":"type_text","id":3,"text":"more words","mode":"append","submit":false}""") as AgentAction.TypeText
+        assertEquals("append", append.mode)
+        assertEquals("more words", append.text)
+
+        val alarm = client.parseAction("""{"action":"set_alarm","hour":6,"minute":30,"message":"Wake up"}""") as AgentAction.SetAlarm
+        assertEquals(6, alarm.hour)
+        assertEquals(30, alarm.minute)
+
+        val file = client.parseAction("""{"action":"file_op","op":"write","file_name":"notes.txt","content":"hi","append":true}""") as AgentAction.FileOp
+        assertEquals("write", file.operation)
+        assertEquals("notes.txt", file.fileName)
+        assertTrue(file.append)
+
+        val done = client.parseAction("""{"action":"done","summary":"Done","verified":true,"evidence":"Player shows lofi"}""") as AgentAction.Done
+        assertTrue(done.verified)
+        assertEquals("Player shows lofi", done.evidence)
+
+        assertTrue(client.parseAction("""{"action":"read_screen"}""") is AgentAction.ReadScreen)
+        assertTrue(client.parseAction("""{"action":"clear_text","id":2}""") is AgentAction.ClearText)
+        assertTrue(client.parseAction("""{"action":"long_press","id":5,"duration_ms":800}""") is AgentAction.LongPress)
+        assertTrue(client.parseAction("""{"action":"double_tap","x":500,"y":500,"coord_space":"norm"}""") is AgentAction.DoubleTap)
+        assertTrue(client.parseAction("""{"action":"pinch","zoom_in":false}""") is AgentAction.Pinch)
+        assertTrue(client.parseAction("""{"action":"list_notifications","app_filter":"WhatsApp"}""") is AgentAction.ListNotifications)
+        assertTrue(client.parseAction("""{"action":"reply_notification","target":"Rahul","message":"On my way"}""") is AgentAction.ReplyNotification)
+    }
 }

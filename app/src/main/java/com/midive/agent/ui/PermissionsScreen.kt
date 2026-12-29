@@ -43,7 +43,7 @@ fun PermissionsScreen(
     onOpenOverlay: () -> Unit,
     onRequestNotifications: () -> Unit,
     onOpenBattery: () -> Unit,
-    onOpenUsageAccess: () -> Unit,
+    onOpenNotificationAccess: () -> Unit,
     onOpenWriteSettings: () -> Unit
 ) {
     val palette = LocalMiDivePalette.current
@@ -147,17 +147,34 @@ fun PermissionsScreen(
                 granted = permissions.batteryUnrestricted,
                 onClick = onOpenBattery
             )
-            HorizontalDivider(color = palette.border)
+        }
+
+        Spacer(modifier = Modifier.height(22.dp))
+
+        Text(
+            text = "Optional",
+            style = MaterialTheme.typography.labelMedium,
+            color = palette.muted,
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+        ) {
             PermissionRow(
-                iconRes = R.drawable.ic_usage,
-                label = "Usage access",
-                granted = permissions.usageAccess,
-                onClick = onOpenUsageAccess
+                iconRes = R.drawable.ic_notifications,
+                label = "Notification access",
+                granted = permissions.notificationListener,
+                onClick = onOpenNotificationAccess
             )
             HorizontalDivider(color = palette.border)
             PermissionRow(
                 iconRes = R.drawable.ic_tune,
-                label = "System settings",
+                label = "Brightness control",
                 granted = permissions.writeSettings,
                 onClick = onOpenWriteSettings
             )

@@ -18,6 +18,9 @@ import com.midive.agent.data.HighlightEvent
 import com.midive.agent.data.HighlightShape
 import com.midive.agent.data.ScreenSnapshot
 import com.midive.agent.data.ScrollDirection
+import com.midive.agent.device.DeviceController
+import com.midive.agent.device.FileController
+import com.midive.agent.notifications.MiDiveNotificationListener
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -40,17 +43,74 @@ class ActionExecutor {
         return when (action) {
             is AgentAction.Tap -> performTap(service, action.x, action.y, snapshot, method = "gesture_tap")
             is AgentAction.ClickNode -> performClickNode(service, action.id, snapshot)
-            is AgentAction.TypeText -> performTypeText(service, action.id, action.text, action.submit, snapshot)
+            is AgentAction.TypeText -> performTypeText(service, action.id, action.text, action.submit, action.mode, snapshot)
+            is AgentAction.ClearText -> performClearText(service, action.id, snapshot)
+            is AgentAction.PressEnter -> performPressEnter(service)
+            is AgentAction.LongPress -> performLongPress(service, action, snapshot)
+            is AgentAction.DoubleTap -> performDoubleTap(service, action, snapshot)
+            is AgentAction.Swipe -> performCustomSwipe(service, action, snapshot, isDrag = false)
+            is AgentAction.Drag -> performCustomSwipe(
+                service,
+                AgentAction.Swipe(action.x1, action.y1, action.x2, action.y2, action.durationMs, action.coordSpace, action.thought),
+                snapshot,
+                isDrag = true
+            )
+            is AgentAction.Pinch -> performPinch(service, action, snapshot)
+            is AgentAction.CopyText -> performCopyText(service, action, snapshot)
+            is AgentAction.PasteText -> performPasteText(service, action, snapshot)
+            is AgentAction.ReadClipboard -> DeviceController.readClipboard(service)
+            is AgentAction.ReadScreen -> performReadScreen(snapshot)
             is AgentAction.Wait -> performWait(action.ms, action.reason)
             is AgentAction.Scroll -> performScroll(service, action.direction, snapshot)
             is AgentAction.Back -> {
                 val ok = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                ExecutionResult(ok, if (ok) "back" else "back failed")
+                ExecutionResult(ok, if (ok) "back" else "back failed", method = "global_action")
             }
             is AgentAction.Home -> {
                 val ok = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-                ExecutionResult(ok, if (ok) "home" else "home failed")
+                ExecutionResult(ok, if (ok) "home" else "home failed", method = "global_action")
             }
+            is AgentAction.Recents -> {
+                val ok = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+                ExecutionResult(ok, if (ok) "Opened recents" else "Recents failed", method = "global_action")
+            }
+            is AgentAction.NotificationsPanel -> {
+                val ok = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
+                ExecutionResult(ok, if (ok) "Opened notifications panel" else "Failed to open notifications", method = "global_action")
+            }
+            is AgentAction.QuickSettings -> {
+                val ok = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS)
+                ExecutionResult(ok, if (ok) "Opened quick settings" else "Failed to open quick settings", method = "global_action")
+            }
+            is AgentAction.LockScreen -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val ok = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+                    ExecutionResult(ok, if (ok) "Screen locked" else "Could not lock screen", method = "global_action")
+                } else {
+                    ExecutionResult(false, "Lock screen requires Android 9+", method = "global_action")
+                }
+            }
+            is AgentAction.Flashlight -> DeviceController.setFlashlight(service, action.enabled)
+            is AgentAction.Volume -> DeviceController.controlVolume(service, action.stream, action.operation, action.percent)
+            is AgentAction.MediaControl -> DeviceController.mediaControl(service, action.command)
+            is AgentAction.Brightness -> DeviceController.setBrightness(service, action.mode, action.percent)
+            is AgentAction.DeviceStatus -> DeviceController.getDeviceStatus(service, action.topic)
+            is AgentAction.SetAlarm -> DeviceController.setAlarm(service, action.hour, action.minute, action.message)
+            is AgentAction.SetTimer -> DeviceController.setTimer(service, action.seconds, action.message)
+            is AgentAction.CreateCalendarEvent -> DeviceController.createCalendarEvent(
+                service, action.title, action.startMs, action.endMs, action.location, action.description
+            )
+            is AgentAction.CallNumber -> DeviceController.dialNumber(service, action.number)
+            is AgentAction.DraftSms -> DeviceController.draftSms(service, action.number, action.body)
+            is AgentAction.DraftEmail -> DeviceController.draftEmail(service, action.to, action.subject, action.body)
+            is AgentAction.OpenMaps -> DeviceController.openMaps(service, action.query, action.navigate)
+            is AgentAction.WebSearch -> DeviceController.webSearch(service, action.query)
+            is AgentAction.OpenUrl -> DeviceController.openUrl(service, action.url)
+            is AgentAction.ShareText -> DeviceController.shareText(service, action.text, action.subject)
+            is AgentAction.FileOp -> performFileOp(service, action)
+            is AgentAction.ListNotifications -> performListNotifications(action.appFilter)
+            is AgentAction.ReplyNotification -> performReplyNotification(action.target, action.message)
+            is AgentAction.DismissNotification -> performDismissNotification(action.target)
             is AgentAction.OpenApp -> performOpenApp(service, action.packageOrName)
             is AgentAction.CloseApp -> performCloseApp(service, action.packageOrName, snapshot)
             is AgentAction.TakeScreenshot -> performTakeScreenshot(service)
@@ -171,6 +231,7 @@ class ActionExecutor {
         id: Int,
         text: String,
         submit: Boolean,
+        mode: String,
         snapshot: ScreenSnapshot?
     ): ExecutionResult {
         if (snapshot == null) {
@@ -205,30 +266,55 @@ class ActionExecutor {
             node = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: node
         }
 
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }
         val isPw = item?.isPassword == true || node.isPassword
-        val preview = if (isPw) "[PASSWORD]" else text.take(24)
+        val normalizedMode = mode.trim().lowercase()
+        val finalText = when (normalizedMode) {
+            "clear" -> ""
+            "append" -> {
+                val hintStr = node.hintText?.toString()?.trim().orEmpty()
+                val existingRaw = if (isPw) "" else node.text?.toString().orEmpty()
+                val existing = if (existingRaw.isNotEmpty() && existingRaw == hintStr) "" else existingRaw
+                when {
+                    existing.isEmpty() -> text
+                    existing.endsWith(" ") || text.startsWith(" ") || text.firstOrNull() in setOf(',', '.', '!', '?', ':', ';') ->
+                        existing + text
+                    else -> "$existing $text"
+                }
+            }
+            else -> text
+        }
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
+        }
+        val preview = if (isPw) "[PASSWORD]" else if (normalizedMode == "clear") "(cleared)" else finalText.take(28)
 
         var typedMethod = ""
         if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            typedMethod = "set_text"
+            typedMethod = "set_text:$normalizedMode"
         } else {
             attempts.add("set_text_fail")
             val focused = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focused != null && focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                typedMethod = "focused_set_text"
+                typedMethod = "focused_set_text:$normalizedMode"
                 node = focused
             } else if (!isPw) {
                 attempts.add("focused_set_text_fail")
                 val pasted = runCatching {
                     val cm = service.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("midive_input", text))
+                    cm.setPrimaryClip(ClipData.newPlainText("midive_input", finalText))
+                    if (normalizedMode == "append") {
+                        val len = node.text?.length ?: 0
+                        val selArgs = Bundle().apply {
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, len)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                        }
+                        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                    }
                     (focused ?: node).performAction(AccessibilityNodeInfo.ACTION_PASTE)
                 }.getOrDefault(false)
                 if (pasted) {
-                    typedMethod = "clipboard_paste"
+                    typedMethod = "clipboard_paste:$normalizedMode"
                     node = focused ?: node
                 }
             }
@@ -236,6 +322,16 @@ class ActionExecutor {
 
         if (typedMethod.isEmpty()) {
             return ExecutionResult(false, "Could not type into field", method = "type_failed", fallbackChain = attempts)
+        }
+
+        // Verify actual text landed when readable (not password).
+        if (!isPw && finalText.isNotEmpty()) {
+            delay(80L)
+            runCatching { node.refresh() }
+            val actual = node.text?.toString().orEmpty()
+            if (actual.isNotEmpty() && !actual.contains(text, ignoreCase = true) && normalizedMode == "append") {
+                attempts.add("append_verify_mismatch")
+            }
         }
 
         var submitNote = ""
@@ -254,10 +350,211 @@ class ActionExecutor {
 
         return ExecutionResult(
             success = true,
-            detail = "Typed $preview$submitNote",
+            detail = "Typed ($normalizedMode) $preview$submitNote",
             method = typedMethod,
             fallbackChain = attempts
         )
+    }
+
+    private suspend fun performClearText(
+        service: AccessibilityService,
+        id: Int?,
+        snapshot: ScreenSnapshot?
+    ): ExecutionResult {
+        val targetId = id ?: snapshot?.nodes?.firstOrNull { it.isEditable }?.id
+            ?: run {
+                val focused = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return ExecutionResult(false, "No input field found")
+                val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "") }
+                val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                return ExecutionResult(ok, if (ok) "Cleared text" else "Could not clear text", method = "clear_focused")
+            }
+        return performTypeText(service, targetId, "", submit = false, mode = "clear", snapshot = snapshot)
+    }
+
+    private suspend fun performPressEnter(service: AccessibilityService): ExecutionResult {
+        val focused = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                return ExecutionResult(true, "Pressed Enter/Search", method = "ime_enter")
+            }
+        }
+        return if (tryTapImeSubmitKey(service)) {
+            ExecutionResult(true, "Tapped keyboard Enter/Search", method = "ime_key_tap")
+        } else {
+            ExecutionResult(false, "Could not trigger Enter/Search", method = "ime_enter")
+        }
+    }
+
+    private suspend fun performLongPress(
+        service: AccessibilityService,
+        action: AgentAction.LongPress,
+        snapshot: ScreenSnapshot?
+    ): ExecutionResult {
+        val item = action.id?.let { snapshot?.itemForId(it) }
+        val node = action.id?.let { id ->
+            val cached = snapshot?.nodeForId(id)
+            if (item != null && service is MiDiveAccessibilityService) service.refreshNodeFor(item, cached) else cached
+        }
+        if (node != null && node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+            return ExecutionResult(true, "Long pressed ${item?.displayLabel() ?: "item"}", method = "node_long_click")
+        }
+        val tx = (item?.centerX ?: action.x).toFloat()
+        val ty = (item?.centerY ?: action.y).toFloat()
+        val safeW = (snapshot?.screenWidth ?: service.resources.displayMetrics.widthPixels) - 1
+        val safeH = (snapshot?.screenHeight ?: service.resources.displayMetrics.heightPixels) - 1
+        val sx = tx.coerceIn(1f, safeW.coerceAtLeast(1).toFloat())
+        val sy = ty.coerceIn(1f, safeH.coerceAtLeast(1).toFloat())
+        AgentStateHolder.emitCursorTap(sx, sy)
+        val path = Path().apply { moveTo(sx, sy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, action.durationMs.coerceIn(500, 2_000).toLong())
+        val ok = dispatchGestureAwait(service, GestureDescription.Builder().addStroke(stroke).build())
+        return ExecutionResult(ok, if (ok) "Long pressed (${sx.toInt()}, ${sy.toInt()})" else "Long press failed", method = "gesture_long_press")
+    }
+
+    private suspend fun performDoubleTap(
+        service: AccessibilityService,
+        action: AgentAction.DoubleTap,
+        snapshot: ScreenSnapshot?
+    ): ExecutionResult {
+        val item = action.id?.let { snapshot?.itemForId(it) }
+        val safeW = (snapshot?.screenWidth ?: service.resources.displayMetrics.widthPixels) - 1
+        val safeH = (snapshot?.screenHeight ?: service.resources.displayMetrics.heightPixels) - 1
+        val sx = (item?.centerX ?: action.x).coerceIn(1, safeW.coerceAtLeast(1)).toFloat()
+        val sy = (item?.centerY ?: action.y).coerceIn(1, safeH.coerceAtLeast(1)).toFloat()
+        AgentStateHolder.emitCursorTap(sx, sy)
+        val p1 = Path().apply { moveTo(sx, sy) }
+        val p2 = Path().apply { moveTo(sx, sy) }
+        val s1 = GestureDescription.StrokeDescription(p1, 0L, 45L)
+        val s2 = GestureDescription.StrokeDescription(p2, 115L, 45L)
+        val ok = dispatchGestureAwait(service, GestureDescription.Builder().addStroke(s1).addStroke(s2).build())
+        return ExecutionResult(ok, if (ok) "Double tapped (${sx.toInt()}, ${sy.toInt()})" else "Double tap failed", method = "gesture_double_tap")
+    }
+
+    private suspend fun performCustomSwipe(
+        service: AccessibilityService,
+        action: AgentAction.Swipe,
+        snapshot: ScreenSnapshot?,
+        isDrag: Boolean
+    ): ExecutionResult {
+        val maxW = (snapshot?.screenWidth ?: service.resources.displayMetrics.widthPixels) - 1
+        val maxH = (snapshot?.screenHeight ?: service.resources.displayMetrics.heightPixels) - 1
+        val x1 = action.x1.coerceIn(1, maxW.coerceAtLeast(1)).toFloat()
+        val y1 = action.y1.coerceIn(1, maxH.coerceAtLeast(1)).toFloat()
+        val x2 = action.x2.coerceIn(1, maxW.coerceAtLeast(1)).toFloat()
+        val y2 = action.y2.coerceIn(1, maxH.coerceAtLeast(1)).toFloat()
+        val dur = action.durationMs.coerceIn(120, 2_000).toLong()
+        val ok = dispatchSwipe(service, x1, y1, x2, y2, dur)
+        val verb = if (isDrag) "Dragged" else "Swiped"
+        return ExecutionResult(ok, if (ok) "$verb (${x1.toInt()},${y1.toInt()})->(${x2.toInt()},${y2.toInt()})" else "$verb failed", method = if (isDrag) "gesture_drag" else "gesture_swipe")
+    }
+
+    private suspend fun performPinch(
+        service: AccessibilityService,
+        action: AgentAction.Pinch,
+        snapshot: ScreenSnapshot?
+    ): ExecutionResult {
+        val w = (snapshot?.screenWidth ?: service.resources.displayMetrics.widthPixels).toFloat()
+        val h = (snapshot?.screenHeight ?: service.resources.displayMetrics.heightPixels).toFloat()
+        val cx = if (action.centerX > 0) action.centerX.toFloat() else w * 0.5f
+        val cy = if (action.centerY > 0) action.centerY.toFloat() else h * 0.5f
+        val inner = (w * 0.08f).coerceAtLeast(40f)
+        val outer = (w * 0.30f).coerceAtLeast(140f)
+        val (s1, e1, s2, e2) = if (action.zoomIn) {
+            Quad(cx - inner, cy, cx - outer, cy)
+        } else {
+            Quad(cx - outer, cy, cx - inner, cy)
+        }
+        val path1 = Path().apply { moveTo(s1, e1); lineTo(s2, e2) }
+        val path2 = Path().apply {
+            if (action.zoomIn) {
+                moveTo(cx + inner, cy); lineTo(cx + outer, cy)
+            } else {
+                moveTo(cx + outer, cy); lineTo(cx + inner, cy)
+            }
+        }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path1, 0L, 420L))
+            .addStroke(GestureDescription.StrokeDescription(path2, 0L, 420L))
+            .build()
+        val ok = dispatchGestureAwait(service, g)
+        return ExecutionResult(ok, if (ok) (if (action.zoomIn) "Pinched to zoom in" else "Pinched to zoom out") else "Pinch failed", method = "gesture_pinch")
+    }
+
+    private fun performCopyText(
+        service: AccessibilityService,
+        action: AgentAction.CopyText,
+        snapshot: ScreenSnapshot?
+    ): ExecutionResult {
+        val text = action.text.ifBlank {
+            action.id?.let { id -> snapshot?.itemForId(id)?.let { it.text.ifBlank { it.description } } }.orEmpty()
+        }
+        return if (text.isBlank()) ExecutionResult(false, "No text to copy", method = "clipboard_write")
+        else DeviceController.copyToClipboard(service, text)
+    }
+
+    private fun performPasteText(
+        service: AccessibilityService,
+        action: AgentAction.PasteText,
+        snapshot: ScreenSnapshot?
+    ): ExecutionResult {
+        val cached = action.id?.let { snapshot?.nodeForId(it) }
+        val target = cached ?: service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: return ExecutionResult(false, "No input field focused to paste into", method = "paste")
+        val ok = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        return ExecutionResult(ok, if (ok) "Pasted clipboard text" else "Paste failed", method = "paste")
+    }
+
+    private fun performReadScreen(snapshot: ScreenSnapshot?): ExecutionResult {
+        if (snapshot == null) return ExecutionResult(false, "Could not read screen", method = "read_screen")
+        val text = snapshot.nodes.asSequence()
+            .filter { !it.isPassword }
+            .mapNotNull { n -> (n.text.ifBlank { n.description.ifBlank { n.hintText } }).trim().takeIf { it.isNotEmpty() } }
+            .distinct()
+            .joinToString("\n")
+            .take(3_500)
+        return if (text.isBlank()) {
+            ExecutionResult(true, "Screen (${snapshot.appLabel.ifBlank { snapshot.packageName }}) has no readable text.", method = "read_screen")
+        } else {
+            ExecutionResult(true, "Screen (${snapshot.appLabel.ifBlank { snapshot.packageName }}):\n$text", method = "read_screen")
+        }
+    }
+
+    private fun performFileOp(context: Context, action: AgentAction.FileOp): ExecutionResult {
+        return when (action.operation.trim().lowercase()) {
+            "list", "search", "find" -> FileController.listFiles(context, action.fileName)
+            "read", "cat" -> FileController.readTextFile(context, action.fileName)
+            "write", "create", "save" -> FileController.writeTextFile(context, action.fileName, action.content, append = action.append)
+            "append" -> FileController.writeTextFile(context, action.fileName, action.content, append = true)
+            "rename" -> FileController.renameFile(context, action.fileName, action.newName)
+            "delete", "remove" -> FileController.deleteFile(context, action.fileName)
+            "open", "view" -> FileController.openFile(context, action.fileName)
+            else -> ExecutionResult(false, "Unknown file operation: ${action.operation}", method = "file_op")
+        }
+    }
+
+    private fun performListNotifications(appFilter: String): ExecutionResult {
+        val listener = MiDiveNotificationListener.instance
+            ?: return ExecutionResult(false, "Enable Notification access in Permissions to read notifications.", method = "notif_list")
+        val items = listener.listActive(limit = 12, appFilter = appFilter)
+        if (items.isEmpty()) {
+            return ExecutionResult(true, if (appFilter.isBlank()) "No active notifications." else "No notifications from $appFilter.", method = "notif_list")
+        }
+        val text = items.joinToString("\n") { n ->
+            "[${n.appLabel}] ${n.title}: ${n.text}${if (n.canReply) " (replyable)" else ""}"
+        }
+        return ExecutionResult(true, "Notifications (${items.size}):\n$text", method = "notif_list")
+    }
+
+    private fun performReplyNotification(target: String, message: String): ExecutionResult {
+        val listener = MiDiveNotificationListener.instance
+            ?: return ExecutionResult(false, "Enable Notification access in Permissions to reply to notifications.", method = "notif_reply")
+        return listener.reply(target, message)
+    }
+
+    private fun performDismissNotification(target: String): ExecutionResult {
+        val listener = MiDiveNotificationListener.instance
+            ?: return ExecutionResult(false, "Enable Notification access in Permissions to dismiss notifications.", method = "notif_dismiss")
+        return listener.dismiss(target)
     }
 
     private suspend fun tryTapImeSubmitKey(service: AccessibilityService): Boolean {
@@ -474,14 +771,11 @@ class ActionExecutor {
             }
         }
 
-        // If target app isn't currently on screen, check if we're already on Home so we report honestly
+        // If target app isn't currently on screen, report honestly instead of closing an unrelated app!
         return if (isLauncher) {
-            ExecutionResult(true, "$target is not open")
+            ExecutionResult(true, "$target is not open", method = "close_not_open")
         } else {
-            val ok = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-            delay(240L)
-            if (ok) ExecutionResult(true, "Closed $currentLabel")
-            else ExecutionResult(false, "Could not close $target")
+            ExecutionResult(true, "$target is not open on screen right now ($currentLabel is open)", method = "close_wrong_foreground")
         }
     }
 

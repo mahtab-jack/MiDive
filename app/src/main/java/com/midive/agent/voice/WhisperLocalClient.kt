@@ -166,7 +166,7 @@ class WhisperLocalClient(context: Context) {
 
         val floatSamples = pcm16ToFloat(pcm16kMono)
         val langIso = when {
-            languageTag == "auto" -> "auto"
+            languageTag == "auto" || languageTag == "hinglish" -> "auto"
             languageTag.startsWith("hi", ignoreCase = true) -> "hi"
             languageTag.startsWith("en", ignoreCase = true) -> "en"
             else -> languageTag.substringBefore("-").lowercase()

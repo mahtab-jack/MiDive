@@ -14,6 +14,7 @@ import android.os.Process
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.midive.agent.accessibility.MiDiveAccessibilityService
+import com.midive.agent.notifications.MiDiveNotificationListener
 
 data class PermissionStatus(
     val microphone: Boolean,
@@ -21,11 +22,13 @@ data class PermissionStatus(
     val overlay: Boolean,
     val notifications: Boolean,
     val batteryUnrestricted: Boolean,
-    val usageAccess: Boolean = false,
+    val notificationListener: Boolean = false,
     val writeSettings: Boolean = false
 ) {
+    // Only core permissions required for the assistant to function count toward readiness (5/5).
+    // Notification Access and Write Settings (direct brightness) are opt-in when needed.
     val allGranted: Boolean
-        get() = microphone && accessibility && overlay && notifications && batteryUnrestricted && usageAccess && writeSettings
+        get() = microphone && accessibility && overlay && notifications && batteryUnrestricted
 
     val grantedCount: Int
         get() = listOf(
@@ -33,12 +36,10 @@ data class PermissionStatus(
             accessibility,
             overlay,
             notifications,
-            batteryUnrestricted,
-            usageAccess,
-            writeSettings
+            batteryUnrestricted
         ).count { it }
 
-    val totalCount: Int = 7
+    val totalCount: Int = 5
 }
 
 object PermissionHelper {
@@ -50,9 +51,23 @@ object PermissionHelper {
             overlay = hasOverlay(context),
             notifications = hasNotifications(context),
             batteryUnrestricted = isIgnoringBatteryOptimizations(context),
-            usageAccess = hasUsageAccess(context),
+            notificationListener = hasNotificationListener(context),
             writeSettings = hasWriteSettings(context)
         )
+    }
+
+    fun hasNotificationListener(context: Context): Boolean {
+        if (MiDiveNotificationListener.instance != null) return true
+        val expected = ComponentName(context, MiDiveNotificationListener::class.java).flattenToString()
+        val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") ?: return false
+        return flat.split(':').any { it.equals(expected, ignoreCase = true) }
+    }
+
+    fun openNotificationListenerSettings(context: Context) {
+        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }.onFailure { openAppDetailsSettings(context) }
     }
 
     fun hasMicrophone(context: Context): Boolean {

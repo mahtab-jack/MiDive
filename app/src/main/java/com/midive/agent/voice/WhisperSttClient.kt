@@ -263,7 +263,16 @@ class WhisperSttClient {
                         "transcription_config",
                         buildJsonObject {
                             put("mode", "smart")
-                            if (languageTag != "auto") {
+                            if (languageTag == "hinglish" || languageTag == "auto") {
+                                put(
+                                    "language_codes",
+                                    buildJsonArray {
+                                        add(kotlinx.serialization.json.JsonPrimitive("hi-IN"))
+                                        add(kotlinx.serialization.json.JsonPrimitive("en-IN"))
+                                        add(kotlinx.serialization.json.JsonPrimitive("en-US"))
+                                    }
+                                )
+                            } else {
                                 put(
                                     "language_codes",
                                     buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(languageTag)) }
@@ -345,24 +354,27 @@ class WhisperSttClient {
             .addFormDataPart("response_format", "json")
             .addFormDataPart("temperature", "0")
 
-        // Leave language blank for "auto" so Whisper auto-detects cleanly
-        if (languageTag != "auto") {
+        // Leave language blank for "auto" / "hinglish" so Whisper handles Hindi + English code-switching cleanly.
+        if (languageTag != "auto" && languageTag != "hinglish") {
             val iso = languageTag.substringBefore("-").lowercase()
             if (iso.length == 2) {
                 builder.addFormDataPart("language", iso)
             }
         }
 
-        if (languageTag == "en-US" || languageTag == "en-GB") {
+        if (languageTag == "en-US" || languageTag == "en-GB" || languageTag == "en-IN") {
             val promptHint = buildString {
                 append("Android voice command. Apps: ")
                 append(appHints.ifBlank { "Discord, Camera, Settings, YouTube, WhatsApp, Instagram, Chrome, Gmail, Phone, Maps, Spotify" })
-                append(". Actions: open, close, take a screenshot, search, scroll, back, home, Accessibility, Wi-Fi, Bluetooth.")
+                append(". Actions: open, close, flashlight on, volume up, alarm, timer, screenshot, search, scroll, back, home.")
             }
             builder.addFormDataPart("prompt", promptHint.take(240))
         } else if (languageTag == "hi-IN") {
-            val hindiHint = "कैमरा खोलो, सेटिंग खोलो, यूट्यूब खोलो, डिस्कॉर्ड खोलो, स्क्रीनशॉट लो, बंद करो, स्क्रॉल, वापस, होम।"
+            val hindiHint = "यूट्यूब खोलो, डिस्कॉर्ड खोलो, टॉर्च जलाओ, फ्लैशलाइट बंद करो, आवाज़ बढ़ाओ, स्क्रीनशॉट लो, सेटिंग खोलो, बैटरी कितनी है।"
             builder.addFormDataPart("prompt", hindiHint)
+        } else {
+            val bilingualHint = "Hindi, Hinglish, and English voice commands. Examples: YouTube kholo, torch jalao, flashlight on karo, volume badhao, यूट्यूब खोलो, टॉर्च जलाओ, ${appHints.take(60)}"
+            builder.addFormDataPart("prompt", bilingualHint.take(240))
         }
 
         val req = Request.Builder()

@@ -45,7 +45,8 @@ class MiDiveApp : Application() {
             settingsStore = settingsStore,
             voiceController = voiceController,
             runLogStore = runLogStore,
-            taskStore = taskStore
+            taskStore = taskStore,
+            appContext = this
         )
         orchestrator.hasMicrophoneCheck = { PermissionHelper.hasMicrophone(this) }
         orchestrator.onVoiceInterrupt = {

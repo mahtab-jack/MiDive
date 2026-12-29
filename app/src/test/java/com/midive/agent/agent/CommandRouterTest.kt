@@ -53,4 +53,31 @@ class CommandRouterTest {
         assertTrue(CommandRouter.looksLikeYes("हाँ"))
         assertTrue(CommandRouter.looksLikeNo("no"))
     }
+
+    @Test
+    fun matchesFlashlightVolumeMediaBrightnessAlarmTimerAndStatus() {
+        assertEquals(LocalRouteMatch.Flashlight(true), CommandRouter.matchUnambiguousShortcut("turn on flashlight"))
+        assertEquals(LocalRouteMatch.Flashlight(true), CommandRouter.matchUnambiguousShortcut("torch jalao"))
+        assertEquals(LocalRouteMatch.Flashlight(false), CommandRouter.matchUnambiguousShortcut("टॉर्च बंद करो"))
+        assertEquals(LocalRouteMatch.Flashlight(false), CommandRouter.matchUnambiguousShortcut("flashlight band karo"))
+
+        assertEquals(LocalRouteMatch.Volume("music", "up", null), CommandRouter.matchUnambiguousShortcut("volume up"))
+        assertEquals(LocalRouteMatch.Volume("music", "set", 40), CommandRouter.matchUnambiguousShortcut("set volume to 40"))
+        assertEquals(LocalRouteMatch.Volume("music", "down", null), CommandRouter.matchUnambiguousShortcut("awaz kam karo"))
+        assertEquals(LocalRouteMatch.Volume("music", "mute", null), CommandRouter.matchUnambiguousShortcut("mute"))
+
+        assertEquals(LocalRouteMatch.MediaControl("pause"), CommandRouter.matchUnambiguousShortcut("pause music"))
+        assertEquals(LocalRouteMatch.MediaControl("next"), CommandRouter.matchUnambiguousShortcut("next song"))
+        assertEquals(LocalRouteMatch.MediaControl("pause"), CommandRouter.matchUnambiguousShortcut("gaana roko"))
+
+        assertEquals(LocalRouteMatch.Brightness("set", 70), CommandRouter.matchUnambiguousShortcut("brightness 70"))
+        assertEquals(LocalRouteMatch.SetAlarm(6, 0, ""), CommandRouter.matchUnambiguousShortcut("set an alarm for 6 am"))
+        assertEquals(LocalRouteMatch.SetTimer(300, ""), CommandRouter.matchUnambiguousShortcut("set timer for 5 minutes"))
+
+        assertEquals(LocalRouteMatch.DeviceStatus("battery"), CommandRouter.matchUnambiguousShortcut("battery kitni hai"))
+        assertEquals(LocalRouteMatch.DeviceStatus("time"), CommandRouter.matchUnambiguousShortcut("what time is it"))
+        assertEquals(LocalRouteMatch.QuickSettings, CommandRouter.matchUnambiguousShortcut("quick settings"))
+        assertEquals(LocalRouteMatch.OpenApp("youtube"), CommandRouter.matchUnambiguousShortcut("youtube kholo"))
+        assertEquals(LocalRouteMatch.CloseApp("discord"), CommandRouter.matchUnambiguousShortcut("discord band karo"))
+    }
 }

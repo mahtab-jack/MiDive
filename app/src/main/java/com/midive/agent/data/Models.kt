@@ -34,7 +34,8 @@ enum class VoiceEngine(val label: String) {
 enum class ReplyLanguage(val label: String) {
     AUTO("Auto"),
     ENGLISH("English"),
-    HINDI("Hindi")
+    HINDI("Hindi"),
+    HINGLISH("Hinglish")
 }
 
 @Serializable
@@ -159,9 +160,15 @@ data class VoiceLanguageOption(
 val VOICE_LANGUAGE_PRESETS = listOf(
     VoiceLanguageOption(
         tag = "auto",
-        label = "Auto detect",
-        extraTags = listOf("en-US", "hi-IN", "en-GB", "bn-IN", "ta-IN", "te-IN", "mr-IN", "gu-IN", "ur-IN", "es-ES", "fr-FR", "ar-SA", "ja-JP")
+        label = "Auto (EN+HI)",
+        extraTags = listOf("hi-IN", "en-IN", "en-US", "bn-IN", "ta-IN", "te-IN", "mr-IN", "gu-IN", "ur-IN", "es-ES", "fr-FR", "ar-SA", "ja-JP")
     ),
+    VoiceLanguageOption(
+        tag = "hinglish",
+        label = "Hinglish",
+        extraTags = listOf("hi-IN", "en-IN", "en-US")
+    ),
+    VoiceLanguageOption("en-IN", "English (IN)"),
     VoiceLanguageOption("en-US", "English (US)"),
     VoiceLanguageOption("en-GB", "English (UK)"),
     VoiceLanguageOption("hi-IN", "Hindi"),
@@ -342,7 +349,9 @@ data class AgentSettings(
     val highlightStyle: HighlightStyle = HighlightStyle.AUTO,
     val keepListening: Boolean = false,
     val voiceBargeIn: Boolean = true,
-    val overlayEnabled: Boolean = false
+    val overlayEnabled: Boolean = false,
+    val orbX: Int = -1,
+    val orbY: Int = -1
 ) {
     val activeProvider: ProviderConfig?
         get() = providers.firstOrNull { it.id == defaultProviderId } ?: providers.firstOrNull()
@@ -413,8 +422,78 @@ sealed interface AgentAction {
         val id: Int,
         val text: String,
         val submit: Boolean = false,
+        val mode: String = "replace",
         override val thought: String = ""
     ) : AgentAction
+
+    data class ClearText(
+        val id: Int? = null,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class PressEnter(
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class LongPress(
+        val id: Int? = null,
+        val x: Int = 0,
+        val y: Int = 0,
+        val coordSpace: String = "screen",
+        val durationMs: Int = 700,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class DoubleTap(
+        val id: Int? = null,
+        val x: Int = 0,
+        val y: Int = 0,
+        val coordSpace: String = "screen",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class Swipe(
+        val x1: Int,
+        val y1: Int,
+        val x2: Int,
+        val y2: Int,
+        val durationMs: Int = 350,
+        val coordSpace: String = "screen",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class Drag(
+        val x1: Int,
+        val y1: Int,
+        val x2: Int,
+        val y2: Int,
+        val durationMs: Int = 650,
+        val coordSpace: String = "screen",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class Pinch(
+        val zoomIn: Boolean = true,
+        val centerX: Int = 0,
+        val centerY: Int = 0,
+        val coordSpace: String = "screen",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class CopyText(
+        val id: Int? = null,
+        val text: String = "",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class PasteText(
+        val id: Int? = null,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class ReadClipboard(override val thought: String = "") : AgentAction
+
+    data class ReadScreen(override val thought: String = "") : AgentAction
 
     data class Wait(
         val ms: Int = 1500,
@@ -430,6 +509,129 @@ sealed interface AgentAction {
     data class Back(override val thought: String = "") : AgentAction
 
     data class Home(override val thought: String = "") : AgentAction
+
+    data class Recents(override val thought: String = "") : AgentAction
+
+    data class NotificationsPanel(override val thought: String = "") : AgentAction
+
+    data class QuickSettings(override val thought: String = "") : AgentAction
+
+    data class LockScreen(override val thought: String = "") : AgentAction
+
+    data class Flashlight(
+        val enabled: Boolean,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class Volume(
+        val stream: String = "music",
+        val operation: String = "set",
+        val percent: Int? = null,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class MediaControl(
+        val command: String = "play_pause",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class Brightness(
+        val mode: String = "set",
+        val percent: Int? = null,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class DeviceStatus(
+        val topic: String = "all",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class SetAlarm(
+        val hour: Int,
+        val minute: Int = 0,
+        val message: String = "",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class SetTimer(
+        val seconds: Int,
+        val message: String = "",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class CreateCalendarEvent(
+        val title: String,
+        val startMs: Long? = null,
+        val endMs: Long? = null,
+        val location: String = "",
+        val description: String = "",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class CallNumber(
+        val number: String,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class DraftSms(
+        val number: String,
+        val body: String,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class DraftEmail(
+        val to: String = "",
+        val subject: String = "",
+        val body: String = "",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class OpenMaps(
+        val query: String,
+        val navigate: Boolean = false,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class WebSearch(
+        val query: String,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class OpenUrl(
+        val url: String,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class ShareText(
+        val text: String,
+        val subject: String = "",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class FileOp(
+        val operation: String,
+        val fileName: String = "",
+        val content: String = "",
+        val newName: String = "",
+        val append: Boolean = false,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class ListNotifications(
+        val appFilter: String = "",
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class ReplyNotification(
+        val target: String,
+        val message: String,
+        override val thought: String = ""
+    ) : AgentAction
+
+    data class DismissNotification(
+        val target: String,
+        override val thought: String = ""
+    ) : AgentAction
 
     data class OpenApp(
         val packageOrName: String,
@@ -481,6 +683,8 @@ sealed interface AgentAction {
 
     data class Done(
         val summary: String,
+        val verified: Boolean = true,
+        val evidence: String = "",
         override val thought: String = ""
     ) : AgentAction
 }

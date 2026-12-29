@@ -4,6 +4,17 @@ sealed interface LocalRouteMatch {
     data object ClearHighlight : LocalRouteMatch
     data object ResumeReply : LocalRouteMatch
     data object Screenshot : LocalRouteMatch
+    data class Flashlight(val enabled: Boolean) : LocalRouteMatch
+    data class Volume(val stream: String, val operation: String, val percent: Int? = null) : LocalRouteMatch
+    data class MediaControl(val command: String) : LocalRouteMatch
+    data class Brightness(val mode: String, val percent: Int? = null) : LocalRouteMatch
+    data class DeviceStatus(val topic: String) : LocalRouteMatch
+    data object NotificationsPanel : LocalRouteMatch
+    data object QuickSettings : LocalRouteMatch
+    data object Recents : LocalRouteMatch
+    data object LockScreen : LocalRouteMatch
+    data class SetAlarm(val hour: Int, val minute: Int, val message: String = "") : LocalRouteMatch
+    data class SetTimer(val seconds: Int, val message: String = "") : LocalRouteMatch
     data class CloseApp(val target: String) : LocalRouteMatch
     data class OpenSetting(val settingKey: String) : LocalRouteMatch
     data class OpenApp(val target: String) : LocalRouteMatch
@@ -109,6 +120,14 @@ object CommandRouter {
         if (isContinuePreviousCommand(trimmed)) return LocalRouteMatch.ResumeReply
         if (isScreenshotCommand(trimmed)) return LocalRouteMatch.Screenshot
 
+        matchFlashlight(trimmed)?.let { return it }
+        matchVolume(trimmed)?.let { return it }
+        matchMediaControl(trimmed)?.let { return it }
+        matchBrightness(trimmed)?.let { return it }
+        matchSystemPanel(trimmed)?.let { return it }
+        matchAlarmOrTimer(trimmed)?.let { return it }
+        matchDeviceStatus(trimmed)?.let { return it }
+
         val closeTarget = extractDirectCloseApp(trimmed)
         if (closeTarget != null) return LocalRouteMatch.CloseApp(closeTarget)
 
@@ -121,6 +140,140 @@ object CommandRouter {
         if (openTarget != null) return LocalRouteMatch.OpenApp(openTarget)
 
         return null
+    }
+
+    fun matchFlashlight(command: String): LocalRouteMatch.Flashlight? {
+        val lower = command.trim().lowercase().trimEnd('.', '!', '?', '।')
+        if (QUESTION_PREFIX.containsMatchIn(lower) && !lower.contains("kya") && !lower.contains("can you")) return null
+        val mentionsLight = lower.contains("flashlight") || lower.contains("flash light") ||
+            lower.contains("torch") || lower.contains("टॉर्च") || lower.contains("फ्लैशलाइट") || lower.contains("फ्लैश लाइट")
+        if (!mentionsLight) return null
+        val turnOff = Regex("\\b(off|disable|close|band|bujha|stop)\\b").containsMatchIn(lower) ||
+            lower.contains("बंद") || lower.contains("बुझा") || lower.contains("ऑफ")
+        val turnOn = Regex("\\b(on|enable|open|start|jala|jalao|chalu|on karo)\\b").containsMatchIn(lower) ||
+            lower.contains("जला") || lower.contains("चालू") || lower.contains("ऑन") || lower.contains("खोल")
+        return when {
+            turnOff && !turnOn -> LocalRouteMatch.Flashlight(false)
+            turnOn && !turnOff -> LocalRouteMatch.Flashlight(true)
+            else -> null
+        }
+    }
+
+    fun matchVolume(command: String): LocalRouteMatch.Volume? {
+        val lower = command.trim().lowercase().trimEnd('.', '!', '?', '।')
+        val mentionsVol = lower.contains("volume") || lower.contains("awaz") || lower.contains("awaaz") ||
+            lower.contains("sound") || lower.contains("आवाज़") || lower.contains("आवाज") || lower.contains("वॉल्यूम") ||
+            lower == "mute" || lower == "unmute"
+        if (!mentionsVol) return null
+        if (lower.contains("setting") || lower.contains("सेटिंग")) return null
+        val stream = when {
+            lower.contains("ring") || lower.contains("ringer") -> "ring"
+            lower.contains("alarm") -> "alarm"
+            lower.contains("notif") -> "notif"
+            lower.contains("call") -> "call"
+            else -> "music"
+        }
+        val pctMatch = Regex("\\b(\\d{1,3})\\s*%?\\b").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+        return when {
+            lower.contains("unmute") || lower.contains("अनम्यूट") -> LocalRouteMatch.Volume(stream, "unmute")
+            lower.contains("mute") || lower.contains("silent") || lower.contains("म्यूट") -> LocalRouteMatch.Volume(stream, "mute")
+            lower.contains("max") || lower.contains("full") || lower.contains("फुल") -> LocalRouteMatch.Volume(stream, "max")
+            pctMatch != null && pctMatch in 0..100 -> LocalRouteMatch.Volume(stream, "set", pctMatch)
+            Regex("\\b(up|increase|raise|higher|badhao|badha|zyada)\\b").containsMatchIn(lower) || lower.contains("बढ़ा") || lower.contains("तेज") ->
+                LocalRouteMatch.Volume(stream, "up")
+            Regex("\\b(down|decrease|lower|kam|slow|ghatao)\\b").containsMatchIn(lower) || lower.contains("कम") || lower.contains("धीमा") ->
+                LocalRouteMatch.Volume(stream, "down")
+            else -> null
+        }
+    }
+
+    fun matchMediaControl(command: String): LocalRouteMatch.MediaControl? {
+        val lower = command.trim().lowercase().trimEnd('.', '!', '?', '।')
+        return when {
+            lower in setOf("pause", "pause music", "pause song", "stop music", "gaana roko", "गाना रोको") ->
+                LocalRouteMatch.MediaControl("pause")
+            lower in setOf("resume music", "play music", "play song", "gaana chalao", "गाना चलाओ") ->
+                LocalRouteMatch.MediaControl("play")
+            lower in setOf("next song", "next track", "skip song", "agla gaana", "अगला गाना") ->
+                LocalRouteMatch.MediaControl("next")
+            lower in setOf("previous song", "prev song", "last song", "pichla gaana", "पिछला गाना") ->
+                LocalRouteMatch.MediaControl("previous")
+            else -> null
+        }
+    }
+
+    fun matchBrightness(command: String): LocalRouteMatch.Brightness? {
+        val lower = command.trim().lowercase().trimEnd('.', '!', '?', '।')
+        if (!lower.contains("brightness") && !lower.contains("ब्राइटनेस")) return null
+        if (lower.contains("setting") || lower.contains("सेटिंग")) return null
+        val pct = Regex("\\b(\\d{1,3})\\s*%?\\b").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+        return when {
+            lower.contains("auto") || lower.contains("ऑटो") -> LocalRouteMatch.Brightness("auto")
+            lower.contains("max") || lower.contains("full") -> LocalRouteMatch.Brightness("max")
+            lower.contains("min") || lower.contains("lowest") -> LocalRouteMatch.Brightness("min")
+            pct != null && pct in 0..100 -> LocalRouteMatch.Brightness("set", pct)
+            Regex("\\b(up|increase|raise|higher|badhao)\\b").containsMatchIn(lower) || lower.contains("बढ़ा") -> LocalRouteMatch.Brightness("up")
+            Regex("\\b(down|decrease|lower|kam)\\b").containsMatchIn(lower) || lower.contains("कम") -> LocalRouteMatch.Brightness("down")
+            else -> null
+        }
+    }
+
+    fun matchSystemPanel(command: String): LocalRouteMatch? {
+        val lower = command.trim().lowercase().trimEnd('.', '!', '?', '।')
+        return when (lower) {
+            "open notifications", "show notifications", "notifications panel", "नोटिफिकेशन दिखाओ" ->
+                LocalRouteMatch.NotificationsPanel
+            "quick settings", "open quick settings", "show quick settings", "क्विक सेटिंग्स" ->
+                LocalRouteMatch.QuickSettings
+            "recents", "recent apps", "open recents", "show recent apps", "रीसेंट ऐप्स" ->
+                LocalRouteMatch.Recents
+            "lock screen", "lock phone", "lock the phone", "स्क्रीन लॉक करो", "फोन लॉक करो" ->
+                LocalRouteMatch.LockScreen
+            else -> null
+        }
+    }
+
+    fun matchAlarmOrTimer(command: String): LocalRouteMatch? {
+        val lower = command.trim().lowercase().trimEnd('.', '!', '?', '।')
+        if (lower.contains("alarm") || lower.contains("अलार्म")) {
+            val m = Regex("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|baje|बजे)?").find(lower) ?: return null
+            var h = m.groupValues[1].toIntOrNull() ?: return null
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val suffix = m.groupValues[3].replace(".", "")
+            if (suffix == "pm" && h in 1..11) h += 12
+            if (suffix == "am" && h == 12) h = 0
+            if (h in 0..23 && min in 0..59) {
+                return LocalRouteMatch.SetAlarm(h, min, "")
+            }
+        }
+        if (lower.contains("timer") || lower.contains("टाइमर")) {
+            val m = Regex("(\\d{1,4})\\s*(second|sec|seconds|minute|min|minutes|hour|hr|hours|मिनट|सेकंड)").find(lower) ?: return null
+            val n = m.groupValues[1].toIntOrNull() ?: return null
+            val unit = m.groupValues[2]
+            val secs = when {
+                unit.startsWith("hour") || unit.startsWith("hr") -> n * 3600
+                unit.startsWith("min") || unit.contains("मिनट") -> n * 60
+                else -> n
+            }
+            if (secs in 1..86_400) return LocalRouteMatch.SetTimer(secs, "")
+        }
+        return null
+    }
+
+    fun matchDeviceStatus(command: String): LocalRouteMatch.DeviceStatus? {
+        val lower = command.trim().lowercase().trimEnd('.', '!', '?', '।')
+        return when {
+            lower.contains("battery") || lower.contains("बैटरी") -> {
+                if (lower.contains("setting") || lower.contains("सेटिंग") || lower.contains("open") || lower.contains("खोल")) null
+                else LocalRouteMatch.DeviceStatus("battery")
+            }
+            lower in setOf("what time is it", "what's the time", "whats the time", "time", "tell me the time", "time kya hua", "time kya hua hai", "समय क्या हुआ", "कितने बजे हैं") ->
+                LocalRouteMatch.DeviceStatus("time")
+            lower in setOf("what's the date", "what is the date", "today's date", "date", "aaj kya tarikh hai", "आज क्या तारीख है") ->
+                LocalRouteMatch.DeviceStatus("date")
+            lower in setOf("device status", "phone status") -> LocalRouteMatch.DeviceStatus("all")
+            else -> null
+        }
     }
 
     fun hasMultiStepIntent(rawCommand: String): Boolean {
@@ -230,7 +383,7 @@ object CommandRouter {
                 .takeIf { it.isNotEmpty() && !it.equals("door", true) && !it.equals("eyes", true) }
         }
 
-        val hiMatch = Regex("^(.{2,28})\\s+(?:बंद|क्लोज़|क्लोज|एग्जिट)(?:\\s+(?:करो|कर\\s*दो|कीजिए))?$")
+        val hiMatch = Regex("^(.{2,28})\\s+(?:बंद|क्लोज़|क्लोज|एग्जिट|band)(?:\\s+(?:करो|कर\\s*दो|कीजिए|karo|kardo))?$", RegexOption.IGNORE_CASE)
             .matchEntire(cleaned)
         if (hiMatch != null) {
             return stripTargetNoise(hiMatch.groupValues[1])
@@ -282,7 +435,7 @@ object CommandRouter {
             return candidate.takeIf { it.isNotEmpty() && !it.contains(",") }
         }
 
-        val hiMatch = Regex("^(.{2,28})\\s+(?:खोलो|खोलिए|खोल\\s*दो|चालू\\s*करो|ओपन\\s*करो|ओपन)$")
+        val hiMatch = Regex("^(.{2,28})\\s+(?:खोलो|खोलिए|खोल\\s*दो|चालू\\s*करो|ओपन\\s*करो|ओपन|kholo|khol|open\\s*karo|chalu\\s*karo)$", RegexOption.IGNORE_CASE)
             .matchEntire(cleaned)
         if (hiMatch != null) {
             val candidate = stripTargetNoise(hiMatch.groupValues[1])
@@ -332,18 +485,21 @@ object CommandRouter {
         )
     }
 
-    const val TOOL_CAPABILITIES_SUMMARY = """Available MiDive Android tools:
-- open_app: Open ANY installed app (e.g., YouTube, Discord, WhatsApp, Instagram, Chrome, Spotify, Camera, Settings, etc.).
-- close_app: Send the current app back to the Home screen.
-- open_setting: Open Android system settings pages (Wi-Fi, Bluetooth, Display, Sound, Battery, Storage, Notifications, Location, Apps, Accessibility, etc.).
-- click_node / tap: Click UI elements by node id or screen coordinates (supports reading visual screenshots AND UI hierarchy).
-- type_text: Type text into search boxes, message fields, or inputs (with optional submit=true to press Search/Enter).
-- scroll: Scroll up, down, left, or right.
-- back / home: Press Android Back or Home.
-- wait: Pause for an app splash screen, animation, or page load to finish.
-- take_screenshot: Capture a screenshot of the phone.
-- highlight: Visually circle, box, or point an arrow at something on screen.
-- save_memory / forget_memory: Save or remove user preferences and facts.
-- ask_confirm: Ask the user before sensitive actions (payments, deletes, sending messages, posting).
-Not possible directly: bypassing lock screens, entering passwords/OTPs, force-killing background processes, or reading FLAG_SECURE screens."""
+    const val TOOL_CAPABILITIES_SUMMARY = """Available MiDive Android tools (prefer direct APIs over opening Settings!):
+- flashlight: Turn torch/flashlight ON or OFF directly via CameraManager.
+- volume: Set, raise, lower, mute, unmute, or max media/ring/alarm/notification/call volume directly.
+- media: Play, pause, next, previous, or stop media playback directly.
+- brightness: Set, raise, lower, min, max, or auto brightness directly (uses Write Settings when granted).
+- device_status: Read live time, date, battery %, charging, volume, brightness, Wi-Fi/network, Bluetooth, and free storage.
+- set_alarm / set_timer / create_event: Native Android alarms, timers, and calendar event drafts.
+- call / draft_sms / draft_email / open_maps / web_search / open_url / share: Native Android intents (drafts never send silently).
+- file_op: Scoped file list, search, read, write, append, rename, delete (with confirm), and open inside MiDive/Downloads.
+- list_notifications / reply_notification / dismiss_notification: Opt-in NotificationListenerService access (replies need confirm).
+- open_app / close_app / open_setting: Launch any installed app, go home from current app, or open 21 Android Settings pages.
+- UI & gestures: click_node, tap, long_press, double_tap, swipe_coords, drag, pinch, scroll, wait, read_screen, highlight.
+- Text & clipboard: type_text (mode='replace'|'append'|'clear', submit=true/false), clear_text, press_enter, copy_text, paste_text, read_clipboard.
+- System: back, home, recents, notifications_panel, quick_settings, lock_screen, take_screenshot.
+- Memory: save_memory / forget_memory (including reply language: Auto, English, Hindi, Hinglish).
+- Safety: ask_confirm before payments, sending, deleting, calls, installs, or security changes.
+Not possible directly: bypassing lock screens, entering passwords/OTPs, force-killing background apps, or reading FLAG_SECURE screens."""
 }
