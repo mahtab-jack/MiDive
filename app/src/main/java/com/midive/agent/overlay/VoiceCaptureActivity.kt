@@ -121,7 +121,7 @@ class VoiceCaptureActivity : ComponentActivity() {
             app.voiceController.startListening(
                 onResult = { transcript ->
                     closeImmediately()
-                    app.orchestrator.startCommand(transcript)
+                    app.orchestrator.startCommand(transcript, inputSource = "overlay_voice")
                 },
                 onError = { err ->
                     if (err == "No speech heard" || err == "Timed out") {

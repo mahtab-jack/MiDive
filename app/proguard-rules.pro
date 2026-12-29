@@ -12,6 +12,7 @@
     *** Companion;
 }
 -keep class com.midive.agent.data.** { *; }
+-keep class com.midive.agent.debug.** { *; }
 -keepclasseswithmembernames class com.midive.agent.voice.WhisperLocalClient {
     native <methods>;
 }

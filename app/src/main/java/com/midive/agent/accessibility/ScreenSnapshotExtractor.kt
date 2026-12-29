@@ -24,7 +24,8 @@ class ScreenSnapshotExtractor(private val appPackage: String) {
 
     fun capture(service: AccessibilityService): ScreenSnapshot? {
         val (screenWidth, screenHeight) = getScreenSize(service)
-        val root = selectTargetRoot(service) ?: return null
+        val selection = selectTargetRoot(service) ?: return null
+        val root = selection.root
 
         val packageName = root.packageName?.toString().orEmpty()
         val appLabel = resolveAppLabel(service.packageManager, packageName)
@@ -32,9 +33,17 @@ class ScreenSnapshotExtractor(private val appPackage: String) {
         val items = mutableListOf<UiNodeItem>()
         val nodeRefs = LinkedHashMap<Int, AccessibilityNodeInfo>()
         var nextId = 1
+        var truncatedByNodeCap = false
+        var hitMaxDepth = false
 
         fun traverse(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > MAX_DEPTH || items.size >= MAX_NODES) {
+            if (node == null) return
+            if (depth > MAX_DEPTH) {
+                hitMaxDepth = true
+                return
+            }
+            if (items.size >= MAX_NODES) {
+                truncatedByNodeCap = true
                 return
             }
 
@@ -118,7 +127,10 @@ class ScreenSnapshotExtractor(private val appPackage: String) {
 
             val childCount = node.childCount
             for (i in 0 until childCount) {
-                if (items.size >= MAX_NODES) break
+                if (items.size >= MAX_NODES) {
+                    truncatedByNodeCap = true
+                    break
+                }
                 val child = try {
                     node.getChild(i)
                 } catch (_: Exception) {
@@ -162,21 +174,42 @@ class ScreenSnapshotExtractor(private val appPackage: String) {
             screenHeight = screenHeight,
             nodes = items,
             compactJson = compactJson,
-            nodeRefs = nodeRefs
+            nodeRefs = nodeRefs,
+            truncatedByNodeCap = truncatedByNodeCap,
+            hitMaxDepth = hitMaxDepth,
+            windowSource = selection.source,
+            windowCount = selection.windowCount,
+            interactiveWindowCount = selection.interactiveWindowCount
         )
     }
 
-    private fun selectTargetRoot(service: AccessibilityService): AccessibilityNodeInfo? {
-        val activeRoot = service.rootInActiveWindow
-        if (activeRoot != null && activeRoot.packageName?.toString() != appPackage) {
-            return activeRoot
-        }
+    private data class RootSelection(
+        val root: AccessibilityNodeInfo,
+        val source: String,
+        val windowCount: Int,
+        val interactiveWindowCount: Int
+    )
 
+    private fun selectTargetRoot(service: AccessibilityService): RootSelection? {
         val windows = try {
             service.windows
         } catch (_: Exception) {
             null
-        } ?: return activeRoot
+        }
+        val totalWindows = windows?.size ?: 1
+        val interactiveWindows = windows?.count {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+        } ?: 1
+
+        val activeRoot = service.rootInActiveWindow
+        if (activeRoot != null && activeRoot.packageName?.toString() != appPackage) {
+            return RootSelection(activeRoot, "active", totalWindows, interactiveWindows)
+        }
+
+        if (windows == null) {
+            return activeRoot?.let { RootSelection(it, "active_only", totalWindows, interactiveWindows) }
+        }
 
         val candidate = windows
             .asSequence()
@@ -202,9 +235,9 @@ class ScreenSnapshotExtractor(private val appPackage: String) {
                 } catch (_: IllegalStateException) {
                 }
             }
-            return candidate
+            return RootSelection(candidate, "windows_fallback", totalWindows, interactiveWindows)
         }
-        return activeRoot
+        return activeRoot?.let { RootSelection(it, "active_self", totalWindows, interactiveWindows) }
     }
 
     private fun buildCompactJson(

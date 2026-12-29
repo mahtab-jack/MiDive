@@ -78,11 +78,13 @@ fun SettingsScreen(
     permissions: PermissionStatus,
     systemVoices: List<String>,
     activeVoiceStatus: String,
+    debugLogCount: Int,
     localWhisperDownloadedIds: Set<String>,
     localWhisperProgress: Map<String, Float>,
     localWhisperError: String,
     onBack: () -> Unit,
     onOpenPermissions: () -> Unit,
+    onOpenDebugLog: () -> Unit,
     onAssistantNameChange: (String) -> Unit,
     onSetDefaultProvider: (String) -> Unit,
     onSelectModel: (String, String) -> Unit,
@@ -766,6 +768,47 @@ fun SettingsScreen(
                         text = "${permissions.grantedCount}/${permissions.totalCount}",
                         style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         color = if (permissions.allGranted) palette.accentGreenFg else palette.accentAmberFg
+                    )
+                }
+                Icon(
+                    painter = painterResource(R.drawable.ic_chevron_right),
+                    contentDescription = null,
+                    tint = palette.muted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            HorizontalDivider(color = palette.border)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenDebugLog)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_log),
+                    contentDescription = null,
+                    tint = palette.ink,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "Debug log",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.ink,
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(palette.canvas)
+                        .border(1.dp, palette.border, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = debugLogCount.toString(),
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        color = palette.muted
                     )
                 }
                 Icon(

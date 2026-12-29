@@ -69,7 +69,8 @@ class AiAgentClient {
         question: String,
         memoryContext: String = "",
         recentConversation: List<Pair<MessageRole, String>> = emptyList(),
-        screenshotBase64: String? = null
+        screenshotBase64: String? = null,
+        onRawResponse: ((attempt: String, raw: String, latencyMs: Long, usedScreenshot: Boolean) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
         val model = provider.activeModel
         if (model.isEmpty()) throw AiApiException("Pick a model in Settings first.")
@@ -78,11 +79,14 @@ class AiAgentClient {
         val sysPrompt = buildConversationalSystemPrompt(assistantName, memoryContext)
         val promptWithHistory = formatPromptWithHistory(question, recentConversation)
 
+        val startedMs = System.currentTimeMillis()
         val raw = when (provider.kind) {
             ProviderKind.GEMINI -> callGeminiPlainText(provider, model, sysPrompt, promptWithHistory, screenshotBase64)
             ProviderKind.OPENAI_COMPATIBLE -> sendOpenAiPlainText(provider, model, sysPrompt, promptWithHistory, screenshotBase64)
             ProviderKind.ANTHROPIC -> callAnthropic(provider, model, sysPrompt, promptWithHistory)
         }
+        val elapsed = System.currentTimeMillis() - startedMs
+        onRawResponse?.invoke("qa_non_stream", raw, elapsed, screenshotBase64 != null && provider.kind != ProviderKind.ANTHROPIC)
         raw.replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
             .replace(Regex("[*_#`]"), "")
             .replace(Regex("\\s+"), " ")
@@ -196,6 +200,7 @@ class AiAgentClient {
         screenshotBase64: String? = null,
         memoryContext: String = "",
         recentConversation: List<Pair<MessageRole, String>> = emptyList(),
+        onRawResponse: ((attempt: String, raw: String, latencyMs: Long, usedScreenshot: Boolean) -> Unit)? = null,
         onDelta: (String) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val model = provider.activeModel
@@ -206,6 +211,7 @@ class AiAgentClient {
         val promptWithHistory = formatPromptWithHistory(question, recentConversation)
 
         val full = StringBuilder()
+        val streamStartMs = System.currentTimeMillis()
         val streamed = runCatching {
             when (provider.kind) {
                 ProviderKind.GEMINI -> streamGeminiText(provider, model, sysPrompt, promptWithHistory, screenshotBase64) { chunk ->
@@ -223,14 +229,30 @@ class AiAgentClient {
                 }
             }
         }
+        val streamElapsed = System.currentTimeMillis() - streamStartMs
+        if (streamed.isSuccess) {
+            onRawResponse?.invoke(
+                if (provider.kind == ProviderKind.ANTHROPIC) "qa_anthropic_non_stream" else "qa_stream",
+                full.toString(),
+                streamElapsed,
+                screenshotBase64 != null && provider.kind != ProviderKind.ANTHROPIC
+            )
+        } else {
+            onRawResponse?.invoke(
+                "qa_stream_error",
+                streamed.exceptionOrNull()?.message.orEmpty(),
+                streamElapsed,
+                screenshotBase64 != null && provider.kind != ProviderKind.ANTHROPIC
+            )
+        }
 
         if (streamed.isFailure && full.isEmpty()) {
             // Retry non-streaming WITH the screenshot first before ever falling back to text-only!
             val withImageFallback = runCatching {
-                answerQuestion(provider, assistantName, question, memoryContext, recentConversation, screenshotBase64)
+                answerQuestion(provider, assistantName, question, memoryContext, recentConversation, screenshotBase64, onRawResponse)
             }
             val fallback = withImageFallback.getOrElse {
-                answerQuestion(provider, assistantName, question, memoryContext, recentConversation, screenshotBase64 = null)
+                answerQuestion(provider, assistantName, question, memoryContext, recentConversation, screenshotBase64 = null, onRawResponse = onRawResponse)
             }
             full.append(fallback)
             onDelta(fallback)
@@ -416,7 +438,8 @@ class AiAgentClient {
         repeatWarning: String = "",
         screenshotBase64: String? = null,
         memoryContext: String = "",
-        recentConversation: List<Pair<MessageRole, String>> = emptyList()
+        recentConversation: List<Pair<MessageRole, String>> = emptyList(),
+        onRawResponse: ((attempt: String, raw: String, latencyMs: Long, usedScreenshot: Boolean) -> Unit)? = null
     ): AgentAction = withContext(Dispatchers.IO) {
         val model = provider.activeModel
         if (model.isEmpty()) throw AiApiException("Pick a model in Settings first.")
@@ -436,13 +459,27 @@ class AiAgentClient {
             recentConversation = recentConversation
         )
 
+        val firstStartMs = System.currentTimeMillis()
         val rawFirst = callProvider(provider, model, sysPrompt, prompt, screenshotBase64, strictRetry = false)
+        onRawResponse?.invoke(
+            "attempt_1",
+            rawFirst,
+            System.currentTimeMillis() - firstStartMs,
+            screenshotBase64 != null && provider.kind != ProviderKind.ANTHROPIC
+        )
         val parsedFirst = runCatching { parseAction(rawFirst) }
         if (parsedFirst.isSuccess) return@withContext parsedFirst.getOrThrow()
 
         // Automatic one-shot repair retry (text-only for reliability)
         val repairPrompt = prompt + "\nIMPORTANT: Reply with ONLY one valid JSON object. Example: {\"action\":\"done\",\"summary\":\"All set.\"}"
+        val secondStartMs = System.currentTimeMillis()
         val rawSecond = callProvider(provider, model, sysPrompt, repairPrompt, null, strictRetry = true)
+        onRawResponse?.invoke(
+            "repair_retry (first parse err: ${parsedFirst.exceptionOrNull()?.message.orEmpty()})",
+            rawSecond,
+            System.currentTimeMillis() - secondStartMs,
+            false
+        )
         val parsedSecond = runCatching { parseAction(rawSecond) }
         if (parsedSecond.isSuccess) return@withContext parsedSecond.getOrThrow()
 

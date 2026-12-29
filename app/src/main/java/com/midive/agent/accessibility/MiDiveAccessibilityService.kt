@@ -61,12 +61,23 @@ class MiDiveAccessibilityService : AccessibilityService() {
         snapshot: com.midive.agent.data.ScreenSnapshot?
     ) = executor.execute(this, action, snapshot)
 
+    data class ScreenshotData(
+        val base64: String,
+        val originalWidth: Int,
+        val originalHeight: Int,
+        val scaledWidth: Int,
+        val scaledHeight: Int,
+        val byteCount: Int
+    )
+
     /**
-     * Captures a compact downscaled JPEG (max 540px wide, quality 62%) via Android 11+
+     * Captures a compact downscaled JPEG (max 720px wide, quality 70%) via Android 11+
      * AccessibilityService.takeScreenshot() for Vision Mode.
      * Returns null safely on API < 30 or FLAG_SECURE / banking screens.
      */
-    suspend fun captureScreenshotBase64(): String? {
+    suspend fun captureScreenshotBase64(): String? = captureScreenshot()?.base64
+
+    suspend fun captureScreenshot(): ScreenshotData? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
 
         val rawBitmap = requestScreenshotBitmap() ?: run {
@@ -77,19 +88,31 @@ class MiDiveAccessibilityService : AccessibilityService() {
 
         return withContext(Dispatchers.Default) {
             try {
+                val origW = rawBitmap.width
+                val origH = rawBitmap.height
                 val maxW = 720
-                val scaled = if (rawBitmap.width > maxW) {
-                    val ratio = maxW.toFloat() / rawBitmap.width.toFloat()
-                    val targetH = (rawBitmap.height * ratio).toInt().coerceAtLeast(1)
+                val scaled = if (origW > maxW) {
+                    val ratio = maxW.toFloat() / origW.toFloat()
+                    val targetH = (origH * ratio).toInt().coerceAtLeast(1)
                     Bitmap.createScaledBitmap(rawBitmap, maxW, targetH, true)
                 } else {
                     rawBitmap
                 }
+                val scaledW = scaled.width
+                val scaledH = scaled.height
                 val out = ByteArrayOutputStream(64 * 1024)
                 scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                val bytes = out.toByteArray()
                 if (scaled !== rawBitmap) scaled.recycle()
                 rawBitmap.recycle()
-                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                ScreenshotData(
+                    base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
+                    originalWidth = origW,
+                    originalHeight = origH,
+                    scaledWidth = scaledW,
+                    scaledHeight = scaledH,
+                    byteCount = bytes.size
+                )
             } catch (_: Exception) {
                 runCatching { rawBitmap.recycle() }
                 null

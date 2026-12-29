@@ -549,7 +549,12 @@ class ScreenSnapshot(
     val screenHeight: Int,
     val nodes: List<UiNodeItem>,
     val compactJson: String,
-    private val nodeRefs: Map<Int, AccessibilityNodeInfo>
+    private val nodeRefs: Map<Int, AccessibilityNodeInfo>,
+    val truncatedByNodeCap: Boolean = false,
+    val hitMaxDepth: Boolean = false,
+    val windowSource: String = "active",
+    val windowCount: Int = 1,
+    val interactiveWindowCount: Int = 1
 ) {
     fun nodeForId(id: Int): AccessibilityNodeInfo? = nodeRefs[id]
 
@@ -560,6 +565,31 @@ class ScreenSnapshot(
             .filter { it.isScrollable }
             .mapNotNull { nodeRefs[it.id] }
             .toList()
+    }
+
+    fun debugSummary(unchanged: Boolean = false): String {
+        val clickable = nodes.count { it.isClickable }
+        val editable = nodes.count { it.isEditable }
+        val scrollable = nodes.count { it.isScrollable }
+        val password = nodes.count { it.isPassword }
+        val sampleLabels = nodes.asSequence()
+            .filter { !it.isPassword }
+            .mapNotNull { n -> (n.text.ifBlank { n.description }).trim().take(24).takeIf { it.isNotEmpty() } }
+            .distinct()
+            .take(12)
+            .joinToString(" | ")
+        return buildString {
+            append("app=").append(appLabel.ifBlank { "-" }).append(" (").append(packageName.ifBlank { "unknown" }).append(")")
+            append(" screen=").append(screenWidth).append('x').append(screenHeight)
+            append(" win=").append(windowSource).append(" (").append(interactiveWindowCount).append('/').append(windowCount).append(")")
+            append(" nodes=").append(nodes.size)
+            append(" [c=").append(clickable).append(" e=").append(editable).append(" s=").append(scrollable).append(" p=").append(password).append(']')
+            if (truncatedByNodeCap) append(" [NODE_CAP_HIT]")
+            if (hitMaxDepth) append(" [DEPTH_CAP_HIT]")
+            if (unchanged) append(" [UNCHANGED]")
+            append(" hash=").append(compactJson.hashCode())
+            if (sampleLabels.isNotBlank()) append("\nlabels: ").append(sampleLabels)
+        }
     }
 
     fun release() {

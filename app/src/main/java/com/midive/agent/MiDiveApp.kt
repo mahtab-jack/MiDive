@@ -7,6 +7,7 @@ import android.os.Looper
 import com.midive.agent.agent.AgentOrchestrator
 import com.midive.agent.agent.AgentStateHolder
 import com.midive.agent.data.SettingsStore
+import com.midive.agent.debug.RunLogStore
 import com.midive.agent.overlay.VoiceCaptureActivity
 import com.midive.agent.util.PermissionHelper
 import com.midive.agent.voice.VoiceController
@@ -14,6 +15,9 @@ import com.midive.agent.voice.VoiceController
 class MiDiveApp : Application() {
 
     lateinit var settingsStore: SettingsStore
+        private set
+
+    lateinit var runLogStore: RunLogStore
         private set
 
     lateinit var voiceController: VoiceController
@@ -28,11 +32,14 @@ class MiDiveApp : Application() {
     override fun onCreate() {
         super.onCreate()
         settingsStore = SettingsStore(this)
+        runLogStore = RunLogStore(this) {
+            settingsStore.settings.value.providers.map { it.apiKey }
+        }
         voiceController = VoiceController(this, settingsStore)
-        orchestrator = AgentOrchestrator(settingsStore, voiceController)
+        orchestrator = AgentOrchestrator(settingsStore, voiceController, runLogStore = runLogStore)
         orchestrator.hasMicrophoneCheck = { PermissionHelper.hasMicrophone(this) }
         orchestrator.onVoiceInterrupt = {
-            triggerListeningNow()
+            triggerListeningNow(inputSource = "barge_in_voice")
         }
 
         orchestrator.onContinueListening = {
@@ -42,7 +49,7 @@ class MiDiveApp : Application() {
                     AgentStateHolder.setIdle()
                     return@Runnable
                 }
-                triggerListeningNow()
+                triggerListeningNow(inputSource = "auto_listen")
             }
             autoListenRunnable = runnable
             // Wait 580ms so MediaPlayer releases audio focus cleanly and speaker echo fades before reopening mic
@@ -50,7 +57,7 @@ class MiDiveApp : Application() {
         }
     }
 
-    private fun triggerListeningNow() {
+    private fun triggerListeningNow(inputSource: String = "auto_listen") {
         if (!PermissionHelper.hasMicrophone(this)) {
             AgentStateHolder.setIdle()
             return
@@ -62,7 +69,7 @@ class MiDiveApp : Application() {
         if (AgentStateHolder.state.value.isAppInForeground) {
             orchestrator.prewarm()
             voiceController.startListening(
-                onResult = { transcript -> orchestrator.startCommand(transcript) },
+                onResult = { transcript -> orchestrator.startCommand(transcript, inputSource = inputSource) },
                 onError = { msg ->
                     if (msg == "No speech heard" || msg == "Timed out") {
                         AgentStateHolder.setIdle()

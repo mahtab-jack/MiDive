@@ -29,6 +29,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.midive.agent.agent.AgentStateHolder
 import com.midive.agent.overlay.AgentOverlayService
+import com.midive.agent.ui.DebugLogScreen
 import com.midive.agent.ui.HomeScreen
 import com.midive.agent.ui.PermissionsScreen
 import com.midive.agent.ui.SettingsScreen
@@ -38,7 +39,8 @@ import com.midive.agent.util.PermissionHelper
 private enum class AppRoute {
     HOME,
     PERMISSIONS,
-    SETTINGS
+    SETTINGS,
+    DEBUG_LOG
 }
 
 class MainActivity : ComponentActivity() {
@@ -57,6 +59,7 @@ class MainActivity : ComponentActivity() {
                 val agentState by AgentStateHolder.state.collectAsState()
                 val settings by app.settingsStore.settings.collectAsState()
                 val sessions by app.settingsStore.sessions.collectAsState()
+                val debugRuns by app.runLogStore.runs.collectAsState()
                 val activeSessionId by app.settingsStore.activeSessionId.collectAsState()
                 val activeSession = remember(sessions, activeSessionId) {
                     sessions.firstOrNull { it.id == activeSessionId }
@@ -67,9 +70,9 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf(PermissionHelper.checkAll(context))
                 }
 
-                // System back returns to Home from Settings/Permissions instead of closing the app
+                // System back steps back through sub-screens instead of closing the app
                 BackHandler(enabled = route != AppRoute.HOME) {
-                    route = AppRoute.HOME
+                    route = if (route == AppRoute.DEBUG_LOG) AppRoute.SETTINGS else AppRoute.HOME
                 }
 
                 val micLauncher = rememberLauncherForActivityResult(
@@ -126,14 +129,14 @@ class MainActivity : ComponentActivity() {
                             }
                             if (agentState.isRunning) {
                                 // Barge-in: stop current run and immediately listen
-                                app.orchestrator.stop()
+                                app.orchestrator.stop(reason = "user_stop")
                             }
                             if (!permissions.microphone) {
                                 micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             } else {
                                 app.orchestrator.prewarm()
                                 app.voiceController.startListening(
-                                    onResult = { transcript -> app.orchestrator.startCommand(transcript) },
+                                    onResult = { transcript -> app.orchestrator.startCommand(transcript, inputSource = "voice") },
                                     onError = { msg ->
                                         if (msg == "No speech heard" || msg == "Timed out") {
                                             AgentStateHolder.setIdle()
@@ -171,9 +174,9 @@ class MainActivity : ComponentActivity() {
                                 sessions = sessions,
                                 activeSession = activeSession,
                                 onMicTap = onMicTap,
-                                onRunCommand = { cmd -> app.orchestrator.startCommand(cmd) },
+                                onRunCommand = { cmd -> app.orchestrator.startCommand(cmd, inputSource = "text") },
                                 onNewSession = {
-                                    app.orchestrator.stop()
+                                    app.orchestrator.stop(reason = "new_session")
                                     app.settingsStore.startNewSession()
                                     AgentStateHolder.setIdle()
                                 },
@@ -226,11 +229,13 @@ class MainActivity : ComponentActivity() {
                                 permissions = permissions,
                                 systemVoices = systemVoices,
                                 activeVoiceStatus = voiceStatus,
+                                debugLogCount = debugRuns.size,
                                 localWhisperDownloadedIds = localWhisperDownloaded,
                                 localWhisperProgress = localWhisperProgress,
                                 localWhisperError = localWhisperError,
                                 onBack = { route = AppRoute.HOME },
                                 onOpenPermissions = { route = AppRoute.PERMISSIONS },
+                                onOpenDebugLog = { route = AppRoute.DEBUG_LOG },
                                 onAssistantNameChange = { app.settingsStore.updateAssistantName(it) },
                                 onSetDefaultProvider = { app.settingsStore.setDefaultProvider(it) },
                                 onSelectModel = { pid, model ->
@@ -300,6 +305,17 @@ class MainActivity : ComponentActivity() {
                                         else AgentOverlayService.stop(context)
                                     }
                                 }
+                            )
+                        }
+
+                        AppRoute.DEBUG_LOG -> {
+                            DebugLogScreen(
+                                runs = debugRuns,
+                                onBack = { route = AppRoute.SETTINGS },
+                                onExportJson = { runId -> app.runLogStore.exportJson(runId) },
+                                onExportText = { runId -> app.runLogStore.exportText(runId) },
+                                onDeleteRun = { runId -> app.runLogStore.deleteRun(runId) },
+                                onClearAll = { app.runLogStore.clearAll() }
                             )
                         }
                     }
